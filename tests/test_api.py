@@ -1034,6 +1034,97 @@ async def test_full_pipeline():
             except Exception:
                 pass
 
+        # 18. Shodan Screenshot Preview Proxy (/api/proxy/preview)
+        print("[*] Testing Shodan Screenshot Preview Proxy (/api/proxy/preview)...")
+        from backend.services.shodan_service import shodan_service
+
+        shodan_preview_hits = 0
+
+        async def handle_mock_shodan_img(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            nonlocal shodan_preview_hits
+            try:
+                raw_req = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+                text_req = raw_req.decode("utf-8", errors="ignore")
+                first_line = text_req.splitlines()[0] if text_req else ""
+                req_path = first_line.split(" ")[1] if len(first_line.split(" ")) >= 2 else "/"
+                shodan_preview_hits += 1
+
+                if req_path == "/host/93.66.40.62/image?p=8050":
+                    hdr = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(JPEG_SOI_EOI)}\r\n\r\n".encode()
+                    )
+                    writer.write(hdr + JPEG_SOI_EOI)
+                elif req_path == "/host/93.66.40.62/image?p=554":
+                    writer.write(
+                        b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                elif req_path == "/host/93.66.40.62/image?p=8080":
+                    bad_body = b"<html><script>alert('xss')</script></html>"
+                    hdr = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(bad_body)}\r\n\r\n".encode()
+                    )
+                    writer.write(hdr + bad_body)
+                else:
+                    writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+        mock_shodan_srv = await asyncio.start_server(handle_mock_shodan_img, "127.0.0.1", 0)
+        mock_shodan_port = mock_shodan_srv.sockets[0].getsockname()[1]
+        orig_web_base = shodan_service.web_base_url
+        shodan_service.web_base_url = f"http://127.0.0.1:{mock_shodan_port}"
+        shodan_service.clear_preview_cache()
+        try:
+            # 18a. Valid JPEG screenshot via ip & port
+            prev_ok = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8050})
+            assert prev_ok.status_code == 200, f"Expected 200 for Shodan preview, got {prev_ok.status_code}: {prev_ok.text}"
+            assert prev_ok.headers.get("content-type", "").startswith("image/jpeg")
+            assert prev_ok.headers.get("x-preview-source") == "shodan"
+            assert prev_ok.content == JPEG_SOI_EOI
+            assert shodan_preview_hits == 1
+
+            # 18b. Second request hits in-memory cache without hitting Shodan upstream again
+            prev_cached = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8050})
+            assert prev_cached.status_code == 200 and prev_cached.content == JPEG_SOI_EOI
+            assert shodan_preview_hits == 1, f"Expected cached preview hit, got {shodan_preview_hits} upstream hits"
+
+            # 18c. Feed ID lookup works (if sample_feed matches 93.66.40.62:8050 or dedicated test feed)
+            if sample_feed["ip"] == "93.66.40.62" and int(sample_feed["port"]) == 8050:
+                prev_fid = await client.get("/api/proxy/preview", params={"feed_id": sample_feed["id"]})
+                assert prev_fid.status_code == 200 and prev_fid.content == JPEG_SOI_EOI
+
+            # 18d. /login redirect, disguised HTML payload, and 404 return clean 404
+            prev_login = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 554})
+            assert prev_login.status_code == 404, f"Expected 404 for /login redirect, got {prev_login.status_code}"
+            prev_html = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8080})
+            assert prev_html.status_code == 404, f"Expected 404 for HTML disguised as image, got {prev_html.status_code}"
+            prev_missing = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8081})
+            assert prev_missing.status_code == 404
+
+            # 18e. SSRF protection rejects cloud metadata and hostnames
+            ssrf_prev_1 = await client.get("/api/proxy/preview", params={"ip": "169.254.169.254", "port": 80})
+            assert ssrf_prev_1.status_code == 403
+            ssrf_prev_2 = await client.get("/api/proxy/preview", params={"ip": "localhost", "port": 80})
+            assert ssrf_prev_2.status_code == 403
+            print("    -> Shodan preview proxy, TTL cache, HTML/login rejection, and SSRF protection verified")
+        finally:
+            shodan_service.web_base_url = orig_web_base
+            shodan_service.clear_preview_cache()
+            mock_shodan_srv.close()
+            await mock_shodan_srv.wait_closed()
+
     print("\n[✓] ALL TESTS PASSED SUCCESSFULLY!")
 
 if __name__ == "__main__":

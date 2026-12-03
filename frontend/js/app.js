@@ -13,6 +13,11 @@ class AppController {
     this.randomAutoSkipTimer = null;
     this.randomSkipCount = 0;
     this.randomSkippedIds = new Set();
+    this.autoLoadListPreviews = localStorage.getItem('worldcams_list_previews') !== '0';
+    this.previewObserver = null;
+    this.cardFeedMap = new WeakMap();
+    this.cardHoverTimer = null;
+    this.hoveredCardFeedId = null;
 
     this.currentFilters = {
       country: '',
@@ -53,6 +58,12 @@ class AppController {
     this.tabCountFav = document.getElementById('tab-count-fav');
     this.btnSidebarRandomCam = document.getElementById('btn-sidebar-random-cam');
     this.btnPlayerRandomCam = document.getElementById('btn-player-random-cam');
+    this.btnToggleListPreviews = document.getElementById('btn-toggle-list-previews');
+    this.feedHoverPreview = document.getElementById('feed-hover-preview');
+    this.feedHoverPreviewImg = document.getElementById('feed-hover-preview-img');
+    this.feedHoverPreviewState = document.getElementById('feed-hover-preview-state');
+    this.feedHoverPreviewTitle = document.getElementById('feed-hover-preview-title');
+    this.feedHoverPreviewSub = document.getElementById('feed-hover-preview-sub');
 
     // Header stats
     this.statTotal = document.getElementById('stat-total');
@@ -184,6 +195,13 @@ class AppController {
     this.btnRandomCamera?.addEventListener('click', onRandomClick);
     this.btnSidebarRandomCam?.addEventListener('click', onRandomClick);
     this.btnPlayerRandomCam?.addEventListener('click', onRandomClick);
+
+    // List Shodan Previews Toggle & Scroll Dismiss
+    this.btnToggleListPreviews?.addEventListener('click', () => {
+      this.toggleListPreviews();
+    });
+    this.updateListPreviewsButton();
+    this.feedGrid?.addEventListener('scroll', () => this.hideCardHoverPreview(), { passive: true });
 
     this.btnReset.addEventListener('click', () => {
       this.resetFilters();
@@ -882,6 +900,7 @@ class AppController {
       const res = await fetch(`/api/tor/status?verify_ip=${verifyIp ? 'true' : 'false'}`, { headers });
       if (res.ok) {
         const st = await res.json();
+        window.shodanPreview?.clearCache();
         this.updateTorUI(st);
         return st;
       }
@@ -914,6 +933,7 @@ class AppController {
           return;
         }
         const st = await res.json();
+        window.shodanPreview?.clearCache();
         this.updateTorUI(st);
         if (this.selectedFeed && window.streamPlayer && (!st.enabled || st.socks_alive)) {
           window.streamPlayer.playFeed(this.selectedFeed);
@@ -935,6 +955,7 @@ class AppController {
         });
         if (res.ok) {
           const st = await res.json();
+          window.shodanPreview?.clearCache();
           this.updateTorUI(st);
           if (this.selectedFeed && window.streamPlayer && (!st.enabled || st.socks_alive)) {
             window.streamPlayer.playFeed(this.selectedFeed);
@@ -1120,15 +1141,203 @@ class AppController {
     }
   }
 
+  updateListPreviewsButton() {
+    if (!this.btnToggleListPreviews) return;
+    this.btnToggleListPreviews.classList.toggle('active', Boolean(this.autoLoadListPreviews));
+    this.btnToggleListPreviews.title = this.autoLoadListPreviews
+      ? 'Auto-loading Shodan screenshot previews for visible cards (click to disable)'
+      : 'Auto-load Shodan screenshot previews in the camera list (click to enable)';
+  }
+
+  toggleListPreviews() {
+    this.autoLoadListPreviews = !this.autoLoadListPreviews;
+    localStorage.setItem('worldcams_list_previews', this.autoLoadListPreviews ? '1' : '0');
+    this.updateListPreviewsButton();
+    if (this.autoLoadListPreviews) {
+      this.observeVisibleCardsForPreviews();
+    } else if (this.previewObserver) {
+      this.previewObserver.disconnect();
+    }
+  }
+
+  setupPreviewObserver() {
+    if (this.previewObserver) {
+      this.previewObserver.disconnect();
+    }
+    if (!this.autoLoadListPreviews || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    this.previewObserver = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        const card = entry.target;
+        this.previewObserver?.unobserve(card);
+        const feed = this.cardFeedMap.get(card);
+        if (feed && this.autoLoadListPreviews) {
+          this.loadCardThumbnailPreview(card, feed, false);
+        }
+      });
+    }, {
+      root: this.feedGrid,
+      rootMargin: '80px 0px',
+      threshold: 0.05
+    });
+  }
+
+  observeVisibleCardsForPreviews() {
+    this.setupPreviewObserver();
+    if (!this.previewObserver || !this.feedGrid) return;
+    this.feedGrid.querySelectorAll('.feed-card').forEach((card) => {
+      const feed = this.cardFeedMap.get(card);
+      if (!feed) return;
+      const cached = window.shodanPreview?.getCached(feed);
+      if (cached) {
+        if (cached.status === 'ok' && cached.url) {
+          this.applyCardPreview(card, cached.url);
+        }
+        return;
+      }
+      this.previewObserver.observe(card);
+    });
+  }
+
+  applyCardPreview(card, blobUrl) {
+    if (!card || !blobUrl) return;
+    const thumbBox = card.querySelector('.feed-card-thumb');
+    const img = thumbBox?.querySelector('img');
+    if (img) {
+      img.src = blobUrl;
+    }
+    if (thumbBox) {
+      thumbBox.classList.add('has-shodan-preview');
+    }
+  }
+
+  async loadCardThumbnailPreview(card, feed, priority = false) {
+    if (!window.shodanPreview || !feed) return;
+    const res = await window.shodanPreview.loadPreview(feed, { priority });
+    if (res.status === 'ok' && res.url && card.isConnected) {
+      this.applyCardPreview(card, res.url);
+    }
+  }
+
+  _positionHoverPreview(card) {
+    if (!this.feedHoverPreview || !card) return;
+    const rect = card.getBoundingClientRect();
+    const popW = 276;
+    const popH = 210;
+    const margin = 12;
+
+    let left = rect.right + margin;
+    if (left + popW > window.innerWidth - margin) {
+      left = rect.left - popW - margin;
+    }
+    if (left < margin) {
+      left = Math.min(window.innerWidth - popW - margin, Math.max(margin, rect.left + 16));
+    }
+
+    let top = rect.top;
+    if (top + popH > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - popH - margin);
+    }
+
+    this.feedHoverPreview.style.left = `${Math.round(left)}px`;
+    this.feedHoverPreview.style.top = `${Math.round(top)}px`;
+  }
+
+  _renderHoverPreviewContent(feed, state) {
+    if (!this.feedHoverPreview) return;
+    if (this.feedHoverPreviewTitle) {
+      this.feedHoverPreviewTitle.textContent = feed.product || 'IP Camera';
+    }
+    if (this.feedHoverPreviewSub) {
+      this.feedHoverPreviewSub.textContent = `${feed.ip}:${feed.port} • ${feed.city || 'Unknown'}, ${feed.country_code || 'XX'}`;
+    }
+
+    if (state.status === 'ok' && state.url) {
+      if (this.feedHoverPreviewImg) {
+        this.feedHoverPreviewImg.src = state.url;
+        this.feedHoverPreviewImg.style.display = 'block';
+      }
+      if (this.feedHoverPreviewState) {
+        this.feedHoverPreviewState.style.display = 'none';
+      }
+      return;
+    }
+
+    if (this.feedHoverPreviewImg) {
+      this.feedHoverPreviewImg.style.display = 'none';
+      this.feedHoverPreviewImg.removeAttribute('src');
+    }
+    if (this.feedHoverPreviewState) {
+      this.feedHoverPreviewState.style.display = 'flex';
+      if (state.status === 'loading') {
+        this.feedHoverPreviewState.innerHTML = '<div class="overlay-spinner"></div><span>Fetching Shodan preview...</span>';
+      } else if (state.status === 'tor_offline') {
+        this.feedHoverPreviewState.innerHTML = '<span>Tor proxy offline (fail-closed)</span>';
+      } else if (state.status === 'rate_limited') {
+        this.feedHoverPreviewState.innerHTML = '<span>Shodan rate limit reached</span>';
+      } else {
+        this.feedHoverPreviewState.innerHTML = '<span>No Shodan screenshot cached</span>';
+      }
+    }
+  }
+
+  scheduleCardHoverPreview(card, feed) {
+    if (window.innerWidth <= 900 || !this.feedHoverPreview || !feed) return;
+    clearTimeout(this.cardHoverTimer);
+    this.hoveredCardFeedId = feed.id;
+
+    const cached = window.shodanPreview?.getCached(feed);
+    const delayMs = cached ? 50 : 160;
+
+    this.cardHoverTimer = setTimeout(async () => {
+      if (this.hoveredCardFeedId !== feed.id || !card.isConnected) return;
+      const initialState = cached
+        ? { status: cached.status, url: cached.url || null }
+        : { status: 'loading', url: null };
+
+      this._renderHoverPreviewContent(feed, initialState);
+      this._positionHoverPreview(card);
+      this.feedHoverPreview.style.display = 'block';
+
+      if (!cached && window.shodanPreview) {
+        const res = await window.shodanPreview.loadPreview(feed, { priority: true });
+        if (this.hoveredCardFeedId !== feed.id || !card.isConnected) return;
+        this._renderHoverPreviewContent(feed, res);
+        if (res.status === 'ok' && res.url) {
+          this.applyCardPreview(card, res.url);
+        }
+      }
+    }, delayMs);
+  }
+
+  hideCardHoverPreview(feedId = null) {
+    if (feedId && this.hoveredCardFeedId && this.hoveredCardFeedId !== feedId) {
+      return;
+    }
+    clearTimeout(this.cardHoverTimer);
+    this.cardHoverTimer = null;
+    this.hoveredCardFeedId = null;
+    if (this.feedHoverPreview) {
+      this.feedHoverPreview.style.display = 'none';
+    }
+  }
+
   renderFeedGrid(resetCount = true) {
     if (!this.feedGrid) return;
 
     if (resetCount) {
       this.visibleCardCount = 100;
+      this.hideCardHoverPreview();
+      this.setupPreviewObserver();
       this.feedGrid.innerHTML = '';
     } else {
       const oldBtn = document.getElementById('grid-load-more-container');
       if (oldBtn) oldBtn.remove();
+      if (!this.previewObserver && this.autoLoadListPreviews) {
+        this.setupPreviewObserver();
+      }
     }
 
     if (this.feeds.length === 0) {
@@ -1157,11 +1366,15 @@ class AppController {
       card.className = `feed-card ${isSelected ? 'active' : ''} ${isBatchSelected ? 'selected' : ''}`;
       card.dataset.feedId = feed.id;
       
-      // Only allow trusted static placeholders in grid thumbnails so the browser never makes direct connections to untrusted Shodan camera IPs
+      // Only allow trusted static placeholders or cached Shodan preview blob URLs in grid thumbnails
       const defaultThumb = 'https://images.unsplash.com/photo-1557597774-9d273605dfa9?w=400&auto=format&fit=crop&q=80';
-      const thumb = (feed.screenshot_url && String(feed.screenshot_url).startsWith('https://images.unsplash.com/'))
-        ? esc(feed.screenshot_url)
-        : defaultThumb;
+      const cachedPreview = window.shodanPreview?.getCached(feed);
+      const hasCachedShodan = Boolean(cachedPreview && cachedPreview.status === 'ok' && cachedPreview.url);
+      const thumb = hasCachedShodan
+        ? cachedPreview.url
+        : ((feed.screenshot_url && String(feed.screenshot_url).startsWith('https://images.unsplash.com/'))
+          ? esc(feed.screenshot_url)
+          : defaultThumb);
 
       const safeId = esc(feed.id);
       const safeProduct = esc(feed.product || 'IP Camera');
@@ -1188,8 +1401,9 @@ class AppController {
           <i data-lucide="trash-2" style="width:11px;height:11px;"></i>
         </button>
 
-        <div class="feed-card-thumb">
+        <div class="feed-card-thumb ${hasCachedShodan ? 'has-shodan-preview' : ''}">
           <img src="${thumb}" alt="${safeProduct}" loading="lazy">
+          <span class="thumb-shodan-badge">SHODAN</span>
         </div>
         <div class="feed-card-info">
           <div class="feed-card-header">
@@ -1234,8 +1448,22 @@ class AppController {
 
       // Card selection for player view
       card.addEventListener('click', () => {
+        this.hideCardHoverPreview(feed.id);
         this.selectFeed(feed);
       });
+
+      card.addEventListener('mouseenter', () => {
+        this.scheduleCardHoverPreview(card, feed);
+      });
+
+      card.addEventListener('mouseleave', () => {
+        this.hideCardHoverPreview(feed.id);
+      });
+
+      this.cardFeedMap.set(card, feed);
+      if (this.autoLoadListPreviews && this.previewObserver && !cachedPreview) {
+        this.previewObserver.observe(card);
+      }
 
       fragment.appendChild(card);
     });

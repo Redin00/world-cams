@@ -14,6 +14,7 @@ class Settings(BaseSettings):
 
     # Shodan API Key
     SHODAN_API_KEY: Optional[str] = None
+    SHODAN_SESSION_COOKIE: Optional[str] = None
 
     # Admin Security
     ADMIN_TOKEN: str = "worldcams-admin-2026"

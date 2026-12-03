@@ -649,8 +649,8 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Forbidden: Automated scanner blocked."}
             )
 
-        # 3. Rate Limiting Check (exempt read-only HLS media chunks from the 360/min API cap)
-        if not (request.method == "GET" and path.startswith("/api/hls/")):
+        # 3. Rate Limiting Check (exempt read-only HLS media chunks & cached preview thumbnails from the 360/min API cap)
+        if not (request.method == "GET" and (path.startswith("/api/hls/") or path == "/api/proxy/preview")):
             if not rate_limiter.check_general_rate(client_ip):
                 logger.warning(f"[WAF] Rate limit exceeded for {client_ip}")
                 return JSONResponse(

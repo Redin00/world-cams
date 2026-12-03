@@ -2660,3 +2660,187 @@ body.resizing-stream iframe {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   Shodan Screenshot Previews (Map Hover Tooltip, Map Popup & Feed List)
+   ========================================================================== */
+#btn-toggle-list-previews.active {
+  background: rgba(6, 182, 212, 0.16);
+  border-color: rgba(6, 182, 212, 0.55);
+  color: var(--accent-cyan);
+}
+
+.feed-card-thumb .thumb-shodan-badge {
+  display: none;
+  position: absolute;
+  bottom: 4px;
+  left: 4px;
+  background: rgba(8, 12, 20, 0.86);
+  border: 1px solid rgba(6, 182, 212, 0.5);
+  color: var(--accent-cyan);
+  font-family: var(--font-mono);
+  font-size: 0.54rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 4px;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.feed-card-thumb.has-shodan-preview img {
+  opacity: 1;
+}
+
+.feed-card-thumb.has-shodan-preview .thumb-shodan-badge {
+  display: inline-block;
+}
+
+/* Floating Hover Preview Popover for Camera List Cards */
+.feed-hover-preview {
+  position: fixed;
+  z-index: 2200;
+  width: 276px;
+  background: var(--bg-secondary);
+  border: 1px solid rgba(6, 182, 212, 0.45);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(6, 182, 212, 0.12);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.hover-preview-media,
+.map-preview-media {
+  position: relative;
+  width: 100%;
+  height: 152px;
+  background: #060911;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.hover-preview-media img,
+.map-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.hover-preview-state,
+.map-preview-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.75rem;
+  text-align: center;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.preview-source-pill,
+.map-preview-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: rgba(8, 12, 20, 0.85);
+  border: 1px solid rgba(6, 182, 212, 0.55);
+  color: var(--accent-cyan);
+  font-family: var(--font-mono);
+  font-size: 0.56rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 2px 5px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.map-preview-tor-tag {
+  color: #c084fc;
+}
+
+.hover-preview-meta,
+.map-preview-meta {
+  padding: 0.5rem 0.65rem;
+}
+
+.hover-preview-title,
+.map-preview-title {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hover-preview-sub,
+.map-preview-sub {
+  margin-top: 0.18rem;
+  font-size: 0.66rem;
+  font-family: var(--font-mono);
+  color: var(--accent-cyan);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Leaflet Hover Preview Tooltip */
+.leaflet-tooltip.map-preview-tooltip {
+  background: var(--bg-secondary);
+  border: 1px solid rgba(6, 182, 212, 0.5);
+  border-radius: var(--radius-md);
+  color: var(--text-main);
+  padding: 0;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.72);
+  width: 244px;
+  overflow: hidden;
+}
+
+.leaflet-tooltip.map-preview-tooltip::before {
+  border-top-color: rgba(6, 182, 212, 0.5);
+}
+
+.map-hover-preview-card .map-preview-media {
+  height: 136px;
+}
+
+/* Map Click Popup Preview */
+.map-popup-preview {
+  position: relative;
+  width: 100%;
+  height: 118px;
+  background: #060911;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  margin-bottom: 0.45rem;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.map-popup-preview.is-empty {
+  height: 36px;
+  background: rgba(15, 23, 42, 0.7);
+}
+
+.map-popup-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.map-popup-preview-msg {
+  font-size: 0.66rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}

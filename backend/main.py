@@ -850,6 +850,68 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
     return StreamResponse(**route_info)
 
 
+@app.get("/api/proxy/preview")
+async def proxy_shodan_preview(
+    feed_id: Optional[str] = Query(None, max_length=128),
+    ip: Optional[str] = Query(None, max_length=64),
+    port: Optional[int] = Query(None, ge=1, le=65535),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Proxy & cache Shodan host screenshot previews:
+    https://www.shodan.io/host/{ip}/image?p={port}
+    Routes through Tor SOCKS5 when enabled (fail-closed) and strips non-image payloads.
+    """
+    target_ip = ip
+    target_port = port
+
+    if feed_id:
+        safe_feed_id = validate_safe_identifier(feed_id, "feed_id")
+        res = await db.execute(select(CameraFeedModel).where(CameraFeedModel.id == safe_feed_id))
+        feed = res.scalar_one_or_none()
+        if not feed:
+            raise HTTPException(status_code=404, detail="Camera feed not found")
+        target_ip = feed.ip
+        target_port = feed.port
+
+    if not target_ip:
+        raise HTTPException(status_code=400, detail="Missing target feed_id or ip")
+
+    effective_port = int(target_port or 554)
+    safe_ip = validate_camera_ip(target_ip, effective_port)
+
+    img_bytes, ctype, status_code = await shodan_service.fetch_shodan_screenshot(
+        safe_ip, effective_port
+    )
+
+    if status_code == 200 and img_bytes:
+        return Response(
+            content=img_bytes,
+            status_code=200,
+            media_type=ctype,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "X-Preview-Source": "shodan",
+                "X-Tor-Routed": "true" if tor_service.enabled else "false",
+                "Content-Security-Policy": (
+                    "default-src 'none'; img-src 'self' data:; "
+                    "script-src 'none'; style-src 'none'; object-src 'none'; sandbox"
+                ),
+            },
+        )
+
+    if status_code == 429:
+        return JSONResponse(
+            status_code=429,
+            content={"available": False, "detail": "Shodan preview rate limit reached."},
+        )
+
+    return JSONResponse(
+        status_code=404,
+        content={"available": False, "detail": "No Shodan screenshot available for this target."},
+    )
+
+
 @app.get("/api/proxy/stream")
 async def proxy_camera_stream(
     feed_id: Optional[str] = Query(None, max_length=128),

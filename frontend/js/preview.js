@@ -1,0 +1,163 @@
+/**
+ * WorldCams Shodan Screenshot Preview Manager
+ * Fetches, caches, and rate-limits Shodan host screenshot previews
+ * proxied via /api/proxy/preview (https://www.shodan.io/host/{ip}/image?p={port}).
+ */
+
+class ShodanPreviewManager {
+  constructor() {
+    this.cache = new Map();
+    this.inflight = new Map();
+    this.queue = [];
+    this.activeCount = 0;
+    this.maxConcurrent = 3;
+    this.maxCacheEntries = 600;
+    this.positiveTtlMs = 30 * 60 * 1000;
+    this.negativeTtlMs = 5 * 60 * 1000;
+    this.shortTtlMs = 20 * 1000;
+  }
+
+  _key(feed) {
+    if (!feed || !feed.ip) return '';
+    return `${feed.ip}:${Number(feed.port) || 554}`;
+  }
+
+  buildApiUrl(feed) {
+    if (feed?.id) {
+      return `/api/proxy/preview?feed_id=${encodeURIComponent(feed.id)}`;
+    }
+    const ip = encodeURIComponent(feed?.ip || '');
+    const port = encodeURIComponent(Number(feed?.port) || 554);
+    return `/api/proxy/preview?ip=${ip}&port=${port}`;
+  }
+
+  getCached(feed) {
+    const key = this._key(feed);
+    if (!key) return null;
+    const entry = this.cache.get(key);
+    if (!entry) return null;
+    if (Date.now() >= entry.expiresAt) {
+      if (entry.url && entry.url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(entry.url);
+        } catch (_) {}
+      }
+      this.cache.delete(key);
+      return null;
+    }
+    // Refresh LRU order
+    this.cache.delete(key);
+    this.cache.set(key, entry);
+    return entry;
+  }
+
+  _setCache(key, status, url = null, ttlMs = this.negativeTtlMs) {
+    const existing = this.cache.get(key);
+    if (existing?.url && existing.url !== url && existing.url.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(existing.url);
+      } catch (_) {}
+    }
+    this.cache.set(key, {
+      status,
+      url,
+      expiresAt: Date.now() + ttlMs
+    });
+    while (this.cache.size > this.maxCacheEntries) {
+      const oldestKey = this.cache.keys().next().value;
+      const oldest = this.cache.get(oldestKey);
+      if (oldest?.url && oldest.url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(oldest.url);
+        } catch (_) {}
+      }
+      this.cache.delete(oldestKey);
+    }
+  }
+
+  clearCache() {
+    for (const entry of this.cache.values()) {
+      if (entry?.url && entry.url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(entry.url);
+        } catch (_) {}
+      }
+    }
+    this.cache.clear();
+  }
+
+  _drainQueue() {
+    while (this.activeCount < this.maxConcurrent && this.queue.length > 0) {
+      const job = this.queue.shift();
+      this.activeCount++;
+      this._executeFetch(job.feed, job.key)
+        .then(job.resolve)
+        .catch(() => job.resolve({ status: 'none', url: null }))
+        .finally(() => {
+          this.activeCount--;
+          this._drainQueue();
+        });
+    }
+  }
+
+  async _executeFetch(feed, key) {
+    try {
+      const res = await fetch(this.buildApiUrl(feed));
+      if (res.ok) {
+        const ctype = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ctype.startsWith('image/')) {
+          this._setCache(key, 'none', null, this.negativeTtlMs);
+          return { status: 'none', url: null };
+        }
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        this._setCache(key, 'ok', blobUrl, this.positiveTtlMs);
+        return { status: 'ok', url: blobUrl };
+      }
+      if (res.status === 503) {
+        this._setCache(key, 'tor_offline', null, this.shortTtlMs);
+        return { status: 'tor_offline', url: null };
+      }
+      if (res.status === 429) {
+        this._setCache(key, 'rate_limited', null, this.shortTtlMs);
+        return { status: 'rate_limited', url: null };
+      }
+      this._setCache(key, 'none', null, this.negativeTtlMs);
+      return { status: 'none', url: null };
+    } catch (_) {
+      this._setCache(key, 'none', null, this.shortTtlMs);
+      return { status: 'none', url: null };
+    }
+  }
+
+  loadPreview(feed, options = {}) {
+    const key = this._key(feed);
+    if (!key) return Promise.resolve({ status: 'none', url: null });
+
+    const cached = this.getCached(feed);
+    if (cached) {
+      return Promise.resolve({ status: cached.status, url: cached.url || null });
+    }
+
+    if (this.inflight.has(key)) {
+      return this.inflight.get(key);
+    }
+
+    const promise = new Promise((resolve) => {
+      const job = { feed, key, resolve };
+      if (options.priority) {
+        this.queue.unshift(job);
+      } else {
+        this.queue.push(job);
+      }
+      this._drainQueue();
+    }).finally(() => {
+      this.inflight.delete(key);
+    });
+
+    this.inflight.set(key, promise);
+    return promise;
+  }
+}
+
+window.shodanPreview = new ShodanPreviewManager();

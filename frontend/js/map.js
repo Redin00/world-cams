@@ -8,6 +8,9 @@ class WorldMap {
     this.map = null;
     this.markersGroup = null;
     this.onSelectFeedCallback = null;
+    this.hoverTooltip = null;
+    this.hoverTimer = null;
+    this.hoveredFeedId = null;
     this.init();
   }
 
@@ -41,6 +44,19 @@ class WorldMap {
     });
     this.map.addLayer(this.markersGroup);
 
+    // Single reusable tooltip for Shodan screenshot hover previews (zero per-marker DOM overhead)
+    this.hoverTooltip = L.tooltip({
+      direction: 'top',
+      offset: [0, -14],
+      opacity: 1,
+      className: 'map-preview-tooltip',
+      interactive: false
+    });
+
+    this.map.on('zoomstart movestart', () => {
+      this.hideHoverTooltip();
+    });
+
     // Recenter button
     const recenterBtn = document.getElementById('btn-recenter-map');
     if (recenterBtn) {
@@ -73,6 +89,9 @@ class WorldMap {
           <span class="map-popup-title">${esc(feed.product || 'IP Camera')}</span>
         </div>
         <div class="map-popup-ip">${esc(feed.ip)}:${esc(feed.port)}</div>
+        <div class="map-popup-preview" data-preview-box>
+          <span class="map-popup-preview-msg">Loading Shodan preview...</span>
+        </div>
         <div class="map-popup-details">
           <div>📍 ${esc(feed.city || 'Unknown')}, ${esc(feed.country_name || 'Unknown')} (${esc(feed.country_code || 'XX')})</div>
           <div>🏢 ${esc(feed.org || 'Unknown Org')}</div>
@@ -85,8 +104,98 @@ class WorldMap {
     `;
   }
 
+  _buildHoverTooltipHtml(feed, previewState = { status: 'loading', url: null }) {
+    const esc = window.escapeHtml || (s => String(s ?? ''));
+    const product = esc(feed.product || 'IP Camera');
+    const ipPort = `${esc(feed.ip)}:${esc(feed.port)}`;
+    const loc = `${esc(feed.city || 'Unknown')}, ${esc(feed.country_code || 'XX')}`;
+    const torBadge = window.app?.torStatus?.enabled ? '<span class="map-preview-tor-tag">TOR</span>' : '';
+
+    let mediaHtml = '';
+    if (previewState.status === 'ok' && previewState.url) {
+      mediaHtml = `
+        <img class="map-preview-img" src="${previewState.url}" alt="${product}">
+        <span class="map-preview-badge">SHODAN${torBadge}</span>
+      `;
+    } else if (previewState.status === 'loading') {
+      mediaHtml = `
+        <div class="map-preview-empty">
+          <div class="overlay-spinner"></div>
+          <span>Fetching Shodan preview...</span>
+        </div>
+      `;
+    } else if (previewState.status === 'tor_offline') {
+      mediaHtml = `<div class="map-preview-empty"><span>Tor proxy offline (fail-closed)</span></div>`;
+    } else if (previewState.status === 'rate_limited') {
+      mediaHtml = `<div class="map-preview-empty"><span>Shodan rate limit reached</span></div>`;
+    } else {
+      mediaHtml = `<div class="map-preview-empty"><span>No Shodan screenshot cached</span></div>`;
+    }
+
+    return `
+      <div class="map-hover-preview-card">
+        <div class="map-preview-media">${mediaHtml}</div>
+        <div class="map-preview-meta">
+          <div class="map-preview-title">${product}</div>
+          <div class="map-preview-sub">${ipPort} &bull; ${loc}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  handleMarkerHoverStart(marker, feed) {
+    if (!this.map || !this.hoverTooltip || !feed) return;
+    if (marker.isPopupOpen && marker.isPopupOpen()) return;
+    clearTimeout(this.hoverTimer);
+    this.hoveredFeedId = feed.id;
+
+    const cached = window.shodanPreview?.getCached(feed);
+    const delayMs = cached ? 40 : 130;
+
+    this.hoverTimer = setTimeout(async () => {
+      if (this.hoveredFeedId !== feed.id || !this.map) return;
+      if (marker.isPopupOpen && marker.isPopupOpen()) return;
+
+      const initialState = cached
+        ? { status: cached.status, url: cached.url || null }
+        : { status: 'loading', url: null };
+
+      this.hoverTooltip
+        .setLatLng(marker.getLatLng())
+        .setContent(this._buildHoverTooltipHtml(feed, initialState));
+      if (!this.map.hasLayer(this.hoverTooltip)) {
+        this.hoverTooltip.addTo(this.map);
+      }
+
+      if (!cached && window.shodanPreview) {
+        const result = await window.shodanPreview.loadPreview(feed, { priority: true });
+        if (this.hoveredFeedId !== feed.id || !this.map || !this.map.hasLayer(this.hoverTooltip)) {
+          return;
+        }
+        this.hoverTooltip.setContent(this._buildHoverTooltipHtml(feed, result));
+      }
+    }, delayMs);
+  }
+
+  handleMarkerHoverEnd(feed = null) {
+    if (feed && this.hoveredFeedId && this.hoveredFeedId !== feed.id) {
+      return;
+    }
+    this.hideHoverTooltip();
+  }
+
+  hideHoverTooltip() {
+    clearTimeout(this.hoverTimer);
+    this.hoverTimer = null;
+    this.hoveredFeedId = null;
+    if (this.map && this.hoverTooltip && this.map.hasLayer(this.hoverTooltip)) {
+      this.map.removeLayer(this.hoverTooltip);
+    }
+  }
+
   renderMarkers(feeds) {
     if (!this.markersGroup) return;
+    this.hideHoverTooltip();
     this.markersGroup.clearLayers();
 
     const bounds = [];
@@ -106,8 +215,20 @@ class WorldMap {
         // Lazy popup generated on demand
         marker.bindPopup(() => this.createPopupContent(feed));
 
-        marker.on('popupopen', () => {
-          const btn = document.getElementById(`popup-play-${feed.id}`);
+        marker.on('mouseover', () => {
+          this.handleMarkerHoverStart(marker, feed);
+        });
+
+        marker.on('mouseout', () => {
+          this.handleMarkerHoverEnd(feed);
+        });
+
+        marker.on('popupopen', async (ev) => {
+          this.hideHoverTooltip();
+          const popupEl = ev?.popup?.getElement?.();
+          const btn = popupEl
+            ? popupEl.querySelector(`#popup-play-${CSS.escape(feed.id)}`)
+            : document.getElementById(`popup-play-${feed.id}`);
           if (btn) {
             btn.addEventListener('click', () => {
               if (this.onSelectFeedCallback) {
@@ -115,9 +236,33 @@ class WorldMap {
               }
             });
           }
+
+          const previewBox = popupEl?.querySelector('[data-preview-box]');
+          if (previewBox && window.shodanPreview) {
+            const res = await window.shodanPreview.loadPreview(feed, { priority: true });
+            if (!popupEl.isConnected) return;
+            if (res.status === 'ok' && res.url) {
+              const img = document.createElement('img');
+              img.className = 'map-popup-preview-img';
+              img.src = res.url;
+              img.alt = feed.product || 'Shodan Preview';
+              previewBox.innerHTML = '';
+              previewBox.appendChild(img);
+              const badge = document.createElement('span');
+              badge.className = 'map-preview-badge';
+              badge.textContent = 'SHODAN';
+              previewBox.appendChild(badge);
+            } else {
+              previewBox.innerHTML = `<span class="map-popup-preview-msg">${
+                res.status === 'tor_offline' ? 'Tor proxy offline' : 'No Shodan screenshot cached'
+              }</span>`;
+              previewBox.classList.add('is-empty');
+            }
+          }
         });
 
         marker.on('click', () => {
+          this.hideHoverTooltip();
           if (this.onSelectFeedCallback && window.innerWidth > 900) {
             this.onSelectFeedCallback(feed);
           }

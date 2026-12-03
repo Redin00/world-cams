@@ -1,17 +1,23 @@
 import time
 import asyncio
+import ipaddress
 import logging
 import uuid
 import json
 import re
 import urllib.parse
-from typing import Optional, Dict, Any, List
+from collections import OrderedDict
+from typing import Optional, Dict, Any, List, Tuple
 import httpx
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
 
 from backend.config import settings
-from backend.security import is_https_camera_port, is_web_camera_port
+from backend.security import (
+    is_https_camera_port,
+    is_web_camera_port,
+    inspect_stream_chunk_safety,
+)
 from backend.services.tor_service import tor_service
 
 logger = logging.getLogger("worldcams.recon")
@@ -26,9 +32,14 @@ class CameraReconService:
         self.api_key: Optional[str] = settings.SHODAN_API_KEY
         self.session_cookie: Optional[str] = getattr(settings, "SHODAN_SESSION_COOKIE", None)
         self.base_url = "https://api.shodan.io"
+        self.web_base_url = "https://www.shodan.io"
         self._last_request_time: float = 0.0
         self._rate_limit_interval: float = 1.05
         self._rate_lock: asyncio.Lock = asyncio.Lock()
+        # In-memory TTL cache for Shodan screenshots: (ip, port) -> (expires_at, status_code, bytes, content_type)
+        self._preview_cache: OrderedDict[Tuple[str, int], Tuple[float, int, Optional[bytes], str]] = OrderedDict()
+        self._preview_cache_max = 500
+        self._preview_inflight: Dict[Tuple[str, int], asyncio.Task] = {}
         self.headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -491,6 +502,161 @@ class CameraReconService:
             "results": matched[:limit],
             "message": "Results served from local reconnaissance dataset."
         }
+
+    @staticmethod
+    def _detect_valid_image_type(data: bytes, raw_ctype: str) -> Optional[str]:
+        """Verify binary payload is a genuine raster image (JPEG/PNG/GIF/WebP) and return safe Content-Type."""
+        if not data or len(data) < 12:
+            return None
+        is_safe, _ = inspect_stream_chunk_safety(data[:512], raw_ctype)
+        if not is_safe:
+            return None
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        return None
+
+    def _put_preview_cache(
+        self, key: Tuple[str, int], status_code: int, data: Optional[bytes], ctype: str, ttl: float
+    ) -> None:
+        self._preview_cache[key] = (time.monotonic() + ttl, status_code, data, ctype)
+        self._preview_cache.move_to_end(key)
+        while len(self._preview_cache) > self._preview_cache_max:
+            self._preview_cache.popitem(last=False)
+
+    def clear_preview_cache(self) -> None:
+        self._preview_cache.clear()
+
+    async def fetch_shodan_screenshot(
+        self,
+        ip: str,
+        port: int,
+        base_url_override: Optional[str] = None,
+    ) -> Tuple[Optional[bytes], str, int]:
+        """
+        Fetch cached or live Shodan host screenshot from:
+        https://www.shodan.io/host/{ip}/image?p={port}
+        Routes through Tor SOCKS5 when Tor is enabled (fail-closed).
+        Returns (image_bytes, content_type, status_code).
+        """
+        cache_key = (str(ip), int(port))
+        if not base_url_override:
+            cached = self._preview_cache.get(cache_key)
+            if cached:
+                exp, st, img_bytes, ctype = cached
+                if time.monotonic() < exp:
+                    self._preview_cache.move_to_end(cache_key)
+                    return img_bytes, ctype, st
+                self._preview_cache.pop(cache_key, None)
+
+        # If Tor is enabled, perform fail-closed check before coalescing or hitting cache misses
+        base_web = (base_url_override or self.web_base_url).rstrip("/")
+        target_url = f"{base_web}/host/{urllib.parse.quote(str(ip), safe='')}/image?p={int(port)}"
+        if tor_service.should_route_via_tor(target_url):
+            await tor_service._require_socks_ready()
+
+        # Coalesce concurrent identical requests when not using an override
+        inflight = None if base_url_override else self._preview_inflight.get(cache_key)
+        if inflight is not None:
+            return await inflight
+
+        async def _do_fetch() -> Tuple[Optional[bytes], str, int]:
+            headers = {
+                "User-Agent": self.headers["User-Agent"],
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Accept-Language": self.headers["Accept-Language"],
+                "Referer": f"{base_web}/host/{urllib.parse.quote(str(ip), safe='')}",
+            }
+            if self.session_cookie:
+                headers["Cookie"] = f"polito={self.session_cookie}"
+
+            allowed_schemes = ("https", "http") if (base_url_override or base_web.startswith("http://127.0.0.1:")) else ("https",)
+            curr_url = target_url
+            max_bytes = 5 * 1024 * 1024
+
+            try:
+                async with await tor_service.create_http_client(
+                    curr_url,
+                    verify=True,
+                    timeout=8.0,
+                    follow_redirects=False,
+                    circuit_key=f"shodan_preview_{ip}_{port}",
+                ) as client:
+                    resp = None
+                    for _ in range(3):
+                        resp = await client.get(curr_url, headers=headers)
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location", "")
+                            if not loc:
+                                return None, "", 404
+                            next_url = urllib.parse.urljoin(curr_url, loc)
+                            np = urllib.parse.urlparse(next_url)
+                            if np.scheme not in allowed_schemes or not np.hostname:
+                                return None, "", 404
+                            # Shodan redirects unauthenticated/missing previews to /login or /account
+                            if any(tok in (np.path or "").lower() for tok in ("/login", "/account", "/register")):
+                                if not base_url_override:
+                                    self._put_preview_cache(cache_key, 404, None, "", 180.0)
+                                return None, "", 404
+                            if not base_url_override:
+                                try:
+                                    ip_obj = ipaddress.ip_address(np.hostname)
+                                    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+                                        return None, "", 403
+                                except ValueError:
+                                    if np.hostname.lower() in ("localhost", "metadata.google.internal"):
+                                        return None, "", 403
+                            curr_url = next_url
+                            continue
+                        break
+
+                    if resp is None:
+                        return None, "", 404
+
+                    if resp.status_code == 429:
+                        if not base_url_override:
+                            self._put_preview_cache(cache_key, 429, None, "", 30.0)
+                        return None, "", 429
+
+                    if resp.status_code != 200:
+                        if not base_url_override and resp.status_code in (404, 410):
+                            self._put_preview_cache(cache_key, 404, None, "", 300.0)
+                        return None, "", 404
+
+                    raw_bytes = resp.content
+                    if len(raw_bytes) > max_bytes:
+                        return None, "", 404
+
+                    raw_ctype = resp.headers.get("content-type", "")
+                    safe_ctype = self._detect_valid_image_type(raw_bytes, raw_ctype)
+                    if not safe_ctype:
+                        if not base_url_override:
+                            self._put_preview_cache(cache_key, 404, None, "", 180.0)
+                        return None, "", 404
+
+                    if not base_url_override:
+                        self._put_preview_cache(cache_key, 200, raw_bytes, safe_ctype, 1800.0)
+                    return raw_bytes, safe_ctype, 200
+            except HTTPException:
+                raise
+            except Exception as e:
+                logger.debug(f"Shodan screenshot fetch notice for {ip}:{port}: {e}")
+                return None, "", 404
+
+        if base_url_override:
+            return await _do_fetch()
+
+        task = asyncio.create_task(_do_fetch())
+        self._preview_inflight[cache_key] = task
+        try:
+            return await task
+        finally:
+            self._preview_inflight.pop(cache_key, None)
 
 shodan_service = CameraReconService()
 
