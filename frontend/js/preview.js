@@ -1,6 +1,6 @@
 /**
  * WorldCams Shodan Screenshot Preview Manager
- * Fetches, caches, and rate-limits Shodan host screenshot previews
+ * Fetches, caches, and gently paces Shodan host screenshot previews
  * proxied via /api/proxy/preview (https://www.shodan.io/host/{ip}/image?p={port}).
  */
 
@@ -10,11 +10,15 @@ class ShodanPreviewManager {
     this.inflight = new Map();
     this.queue = [];
     this.activeCount = 0;
-    this.maxConcurrent = 3;
+    this.maxConcurrent = 1;
+    this.bgGapMs = 750;
+    this.lastNetworkAt = 0;
+    this.bgPauseUntil = 0;
+    this.drainTimer = null;
     this.maxCacheEntries = 600;
     this.positiveTtlMs = 30 * 60 * 1000;
     this.negativeTtlMs = 5 * 60 * 1000;
-    this.shortTtlMs = 20 * 1000;
+    this.shortTtlMs = 15 * 1000;
   }
 
   _key(feed) {
@@ -45,7 +49,6 @@ class ShodanPreviewManager {
       this.cache.delete(key);
       return null;
     }
-    // Refresh LRU order
     this.cache.delete(key);
     this.cache.set(key, entry);
     return entry;
@@ -86,21 +89,55 @@ class ShodanPreviewManager {
     this.cache.clear();
   }
 
-  _drainQueue() {
-    while (this.activeCount < this.maxConcurrent && this.queue.length > 0) {
-      const job = this.queue.shift();
-      this.activeCount++;
-      this._executeFetch(job.feed, job.key)
-        .then(job.resolve)
-        .catch(() => job.resolve({ status: 'none', url: null }))
-        .finally(() => {
-          this.activeCount--;
-          this._drainQueue();
-        });
+  cancelBackgroundJobs() {
+    const kept = [];
+    for (const job of this.queue) {
+      if (job.priority) {
+        kept.push(job);
+      } else {
+        job.resolve({ status: 'cancelled', url: null });
+      }
     }
+    this.queue = kept;
   }
 
-  async _executeFetch(feed, key) {
+  _drainQueue() {
+    if (this.drainTimer) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = null;
+    }
+    if (this.activeCount >= this.maxConcurrent || this.queue.length === 0) {
+      return;
+    }
+
+    const nextJob = this.queue[0];
+    const now = Date.now();
+
+    if (!nextJob.priority) {
+      if (now < this.bgPauseUntil) {
+        this.drainTimer = setTimeout(() => this._drainQueue(), Math.min(2000, this.bgPauseUntil - now));
+        return;
+      }
+      const elapsed = now - this.lastNetworkAt;
+      if (elapsed < this.bgGapMs) {
+        this.drainTimer = setTimeout(() => this._drainQueue(), this.bgGapMs - elapsed);
+        return;
+      }
+    }
+
+    const job = this.queue.shift();
+    this.activeCount++;
+    this._executeFetch(job.feed, job.key, job.priority)
+      .then(job.resolve)
+      .catch(() => job.resolve({ status: 'none', url: null }))
+      .finally(() => {
+        this.activeCount--;
+        this._drainQueue();
+      });
+  }
+
+  async _executeFetch(feed, key, priority = false, attempt = 0) {
+    this.lastNetworkAt = Date.now();
     try {
       const res = await fetch(this.buildApiUrl(feed));
       if (res.ok) {
@@ -119,13 +156,16 @@ class ShodanPreviewManager {
         return { status: 'tor_offline', url: null };
       }
       if (res.status === 429) {
-        this._setCache(key, 'rate_limited', null, this.shortTtlMs);
+        this.bgPauseUntil = Date.now() + 12000;
+        if (priority && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          return this._executeFetch(feed, key, priority, 1);
+        }
         return { status: 'rate_limited', url: null };
       }
       this._setCache(key, 'none', null, this.negativeTtlMs);
       return { status: 'none', url: null };
     } catch (_) {
-      this._setCache(key, 'none', null, this.shortTtlMs);
       return { status: 'none', url: null };
     }
   }
@@ -143,10 +183,17 @@ class ShodanPreviewManager {
       return this.inflight.get(key);
     }
 
+    const priority = Boolean(options.priority);
     const promise = new Promise((resolve) => {
-      const job = { feed, key, resolve };
-      if (options.priority) {
-        this.queue.unshift(job);
+      const job = { feed, key, priority, resolve };
+      if (priority) {
+        // Insert before non-priority background jobs while keeping priority FIFO order
+        const firstBgIdx = this.queue.findIndex((j) => !j.priority);
+        if (firstBgIdx === -1) {
+          this.queue.push(job);
+        } else {
+          this.queue.splice(firstBgIdx, 0, job);
+        }
       } else {
         this.queue.push(job);
       }

@@ -2801,6 +2801,7 @@ body.resizing-stream iframe {
   padding: 0;
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.72);
   width: 244px;
+  white-space: normal;
   overflow: hidden;
 }
 

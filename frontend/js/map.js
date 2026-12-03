@@ -253,9 +253,10 @@ class WorldMap {
               badge.textContent = 'SHODAN';
               previewBox.appendChild(badge);
             } else {
-              previewBox.innerHTML = `<span class="map-popup-preview-msg">${
-                res.status === 'tor_offline' ? 'Tor proxy offline' : 'No Shodan screenshot cached'
-              }</span>`;
+              const emptyMsg = res.status === 'tor_offline'
+                ? 'Tor proxy offline'
+                : (res.status === 'rate_limited' ? 'Shodan rate limit (retry shortly)' : 'No Shodan screenshot cached');
+              previewBox.innerHTML = `<span class="map-popup-preview-msg">${emptyMsg}</span>`;
               previewBox.classList.add('is-empty');
             }
           }

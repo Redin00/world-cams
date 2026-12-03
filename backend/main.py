@@ -73,6 +73,7 @@ async def lifespan(app: FastAPI):
     # Shutdown: clean up background processes
     logger.info("Shutting down Tor bridges & MediaMTX...")
     await tor_service.shutdown()
+    await shodan_service.aclose()
     await mediamtx_service.aclose()
     mediamtx_service.stop()
 

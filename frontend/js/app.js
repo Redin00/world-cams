@@ -13,7 +13,7 @@ class AppController {
     this.randomAutoSkipTimer = null;
     this.randomSkipCount = 0;
     this.randomSkippedIds = new Set();
-    this.autoLoadListPreviews = localStorage.getItem('worldcams_list_previews') !== '0';
+    this.autoLoadListPreviews = localStorage.getItem('worldcams_list_previews') === '1';
     this.previewObserver = null;
     this.cardFeedMap = new WeakMap();
     this.cardHoverTimer = null;
@@ -1155,8 +1155,11 @@ class AppController {
     this.updateListPreviewsButton();
     if (this.autoLoadListPreviews) {
       this.observeVisibleCardsForPreviews();
-    } else if (this.previewObserver) {
-      this.previewObserver.disconnect();
+    } else {
+      window.shodanPreview?.cancelBackgroundJobs?.();
+      if (this.previewObserver) {
+        this.previewObserver.disconnect();
+      }
     }
   }
 

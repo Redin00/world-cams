@@ -40,6 +40,10 @@ class CameraReconService:
         self._preview_cache: OrderedDict[Tuple[str, int], Tuple[float, int, Optional[bytes], str]] = OrderedDict()
         self._preview_cache_max = 500
         self._preview_inflight: Dict[Tuple[str, int], asyncio.Task] = {}
+        self._preview_pace_lock: asyncio.Lock = asyncio.Lock()
+        self._last_preview_fetch_ts: float = 0.0
+        self._preview_min_interval: float = 0.45
+        self._preview_direct_client: Optional[httpx.AsyncClient] = None
         self.headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -532,6 +536,21 @@ class CameraReconService:
     def clear_preview_cache(self) -> None:
         self._preview_cache.clear()
 
+    async def aclose(self) -> None:
+        if self._preview_direct_client is not None and not self._preview_direct_client.is_closed:
+            await self._preview_direct_client.aclose()
+            self._preview_direct_client = None
+
+    def _get_preview_direct_client(self) -> httpx.AsyncClient:
+        if self._preview_direct_client is None or self._preview_direct_client.is_closed:
+            self._preview_direct_client = httpx.AsyncClient(
+                verify=True,
+                timeout=httpx.Timeout(8.0, connect=4.0),
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+            )
+        return self._preview_direct_client
+
     async def fetch_shodan_screenshot(
         self,
         ip: str,
@@ -580,13 +599,29 @@ class CameraReconService:
             max_bytes = 5 * 1024 * 1024
 
             try:
-                async with await tor_service.create_http_client(
-                    curr_url,
-                    verify=True,
-                    timeout=8.0,
-                    follow_redirects=False,
-                    circuit_key=f"shodan_preview_{ip}_{port}",
-                ) as client:
+                use_tor = tor_service.should_route_via_tor(curr_url)
+                if not base_url_override:
+                    async with self._preview_pace_lock:
+                        now = time.monotonic()
+                        wait_s = self._preview_min_interval - (now - self._last_preview_fetch_ts)
+                        if wait_s > 0:
+                            await asyncio.sleep(wait_s)
+                        self._last_preview_fetch_ts = time.monotonic()
+
+                tor_client: Optional[httpx.AsyncClient] = None
+                if use_tor:
+                    tor_client = await tor_service.create_http_client(
+                        curr_url,
+                        verify=True,
+                        timeout=8.0,
+                        follow_redirects=False,
+                        circuit_key=f"shodan_preview_{ip}_{port}",
+                    )
+                    client = tor_client
+                else:
+                    client = self._get_preview_direct_client()
+
+                try:
                     resp = None
                     for _ in range(3):
                         resp = await client.get(curr_url, headers=headers)
@@ -619,8 +654,6 @@ class CameraReconService:
                         return None, "", 404
 
                     if resp.status_code == 429:
-                        if not base_url_override:
-                            self._put_preview_cache(cache_key, 429, None, "", 30.0)
                         return None, "", 429
 
                     if resp.status_code != 200:
@@ -642,6 +675,9 @@ class CameraReconService:
                     if not base_url_override:
                         self._put_preview_cache(cache_key, 200, raw_bytes, safe_ctype, 1800.0)
                     return raw_bytes, safe_ctype, 200
+                finally:
+                    if tor_client is not None:
+                        await tor_client.aclose()
             except HTTPException:
                 raise
             except Exception as e:
