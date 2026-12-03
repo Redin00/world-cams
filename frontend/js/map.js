@@ -126,6 +126,8 @@ class WorldMap {
       `;
     } else if (previewState.status === 'tor_offline') {
       mediaHtml = `<div class="map-preview-empty"><span>Tor proxy offline (fail-closed)</span></div>`;
+    } else if (previewState.status === 'blocked') {
+      mediaHtml = `<div class="map-preview-empty"><span>Shodan blocked VPS IP (403) &mdash; enable Tor or API key</span></div>`;
     } else if (previewState.status === 'rate_limited') {
       mediaHtml = `<div class="map-preview-empty"><span>Shodan rate limit reached</span></div>`;
     } else {
@@ -255,7 +257,9 @@ class WorldMap {
             } else {
               const emptyMsg = res.status === 'tor_offline'
                 ? 'Tor proxy offline'
-                : (res.status === 'rate_limited' ? 'Shodan rate limit (retry shortly)' : 'No Shodan screenshot cached');
+                : (res.status === 'blocked'
+                  ? 'Shodan blocked VPS IP (403) — enable Tor or API key'
+                  : (res.status === 'rate_limited' ? 'Shodan rate limit (retry shortly)' : 'No Shodan screenshot cached'));
               previewBox.innerHTML = `<span class="map-popup-preview-msg">${emptyMsg}</span>`;
               previewBox.classList.add('is-empty');
             }

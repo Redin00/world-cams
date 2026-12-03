@@ -1,5 +1,6 @@
 import time
 import asyncio
+import base64
 import ipaddress
 import logging
 import uuid
@@ -44,6 +45,7 @@ class CameraReconService:
         self._last_preview_fetch_ts: float = 0.0
         self._preview_min_interval: float = 0.45
         self._preview_direct_client: Optional[httpx.AsyncClient] = None
+        self._web_preview_direct_blocked_until: float = 0.0
         self.headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -535,6 +537,7 @@ class CameraReconService:
 
     def clear_preview_cache(self) -> None:
         self._preview_cache.clear()
+        self._web_preview_direct_blocked_until = 0.0
 
     async def aclose(self) -> None:
         if self._preview_direct_client is not None and not self._preview_direct_client.is_closed:
@@ -551,6 +554,79 @@ class CameraReconService:
             )
         return self._preview_direct_client
 
+    async def _fetch_screenshot_via_shodan_api(
+        self, ip: str, port: int
+    ) -> Tuple[Optional[bytes], str, int]:
+        """
+        Fallback to the official Shodan REST API (/shodan/host/{ip}) when www.shodan.io
+        blocks VPS datacenter IPs with 403 Forbidden. Caches screenshots for all ports
+        present on the host banner.
+        """
+        if not self.api_key:
+            return None, "", 403
+
+        host_url = f"{self.base_url.rstrip('/')}/shodan/host/{urllib.parse.quote(str(ip), safe='')}"
+        try:
+            await self._wait_for_rate_limit()
+            async with await tor_service.create_http_client(
+                host_url,
+                verify=True,
+                timeout=10.0,
+                follow_redirects=False,
+                circuit_key=f"shodan_api_preview_{ip}",
+            ) as client:
+                resp = await client.get(host_url, params={"key": self.api_key})
+
+            if resp.status_code == 429:
+                return None, "", 429
+            if resp.status_code in (401, 403):
+                return None, "", 403
+            if resp.status_code == 404:
+                self._put_preview_cache((str(ip), int(port)), 404, None, "", 300.0)
+                return None, "", 404
+            if resp.status_code != 200:
+                return None, "", 404
+
+            payload = resp.json()
+            matched: Optional[Tuple[bytes, str]] = None
+            for item in payload.get("data") or []:
+                item_port = item.get("port")
+                sc = (item.get("opts") or {}).get("screenshot") or item.get("screenshot")
+                if not isinstance(sc, dict):
+                    continue
+                b64_raw = sc.get("data") or ""
+                if not isinstance(b64_raw, str) or not b64_raw:
+                    continue
+                if b64_raw.startswith("data:") and ";base64," in b64_raw:
+                    b64_raw = b64_raw.split(";base64,", 1)[1]
+                try:
+                    decoded = base64.b64decode(b64_raw, validate=False)
+                except Exception:
+                    continue
+                mime_hint = str(sc.get("mime") or "image/jpeg")
+                safe_ctype = self._detect_valid_image_type(decoded, mime_hint)
+                if not safe_ctype:
+                    continue
+                if item_port is not None:
+                    try:
+                        p_int = int(item_port)
+                        self._put_preview_cache((str(ip), p_int), 200, decoded, safe_ctype, 1800.0)
+                        if p_int == int(port):
+                            matched = (decoded, safe_ctype)
+                    except (ValueError, TypeError):
+                        pass
+
+            if matched:
+                return matched[0], matched[1], 200
+
+            self._put_preview_cache((str(ip), int(port)), 404, None, "", 300.0)
+            return None, "", 404
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.debug(f"Shodan API screenshot fallback notice for {ip}:{port}: {e}")
+            return None, "", 403
+
     async def fetch_shodan_screenshot(
         self,
         ip: str,
@@ -560,6 +636,8 @@ class CameraReconService:
         """
         Fetch cached or live Shodan host screenshot from:
         https://www.shodan.io/host/{ip}/image?p={port}
+        Falls back to official Shodan API (/shodan/host/{ip}) if www.shodan.io
+        blocks VPS datacenter IPs (403) and SHODAN_API_KEY is configured.
         Routes through Tor SOCKS5 when Tor is enabled (fail-closed).
         Returns (image_bytes, content_type, status_code).
         """
@@ -576,7 +654,8 @@ class CameraReconService:
         # If Tor is enabled, perform fail-closed check before coalescing or hitting cache misses
         base_web = (base_url_override or self.web_base_url).rstrip("/")
         target_url = f"{base_web}/host/{urllib.parse.quote(str(ip), safe='')}/image?p={int(port)}"
-        if tor_service.should_route_via_tor(target_url):
+        use_tor = tor_service.should_route_via_tor(target_url)
+        if use_tor:
             await tor_service._require_socks_ready()
 
         # Coalesce concurrent identical requests when not using an override
@@ -585,11 +664,20 @@ class CameraReconService:
             return await inflight
 
         async def _do_fetch() -> Tuple[Optional[bytes], str, int]:
+            # If www.shodan.io recently returned 403 on this direct VPS IP, skip straight to official API fallback
+            if not base_url_override and not use_tor and time.monotonic() < self._web_preview_direct_blocked_until:
+                if self.api_key:
+                    return await self._fetch_screenshot_via_shodan_api(ip, int(port))
+                return None, "", 403
+
             headers = {
                 "User-Agent": self.headers["User-Agent"],
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
                 "Accept-Language": self.headers["Accept-Language"],
                 "Referer": f"{base_web}/host/{urllib.parse.quote(str(ip), safe='')}",
+                "Sec-Fetch-Dest": "image",
+                "Sec-Fetch-Mode": "no-cors",
+                "Sec-Fetch-Site": "same-origin",
             }
             if self.session_cookie:
                 headers["Cookie"] = f"polito={self.session_cookie}"
@@ -599,7 +687,6 @@ class CameraReconService:
             max_bytes = 5 * 1024 * 1024
 
             try:
-                use_tor = tor_service.should_route_via_tor(curr_url)
                 if not base_url_override:
                     async with self._preview_pace_lock:
                         now = time.monotonic()
@@ -655,6 +742,14 @@ class CameraReconService:
 
                     if resp.status_code == 429:
                         return None, "", 429
+
+                    if resp.status_code == 403:
+                        logger.info(f"www.shodan.io returned 403 Forbidden for {ip}:{port} (likely VPS/Cloudflare IP block)")
+                        if not use_tor and not base_url_override:
+                            self._web_preview_direct_blocked_until = time.monotonic() + 300.0
+                        if self.api_key and not base_url_override:
+                            return await self._fetch_screenshot_via_shodan_api(ip, int(port))
+                        return None, "", 403
 
                     if resp.status_code != 200:
                         if not base_url_override and resp.status_code in (404, 410):

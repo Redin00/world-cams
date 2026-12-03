@@ -155,6 +155,11 @@ class ShodanPreviewManager {
         this._setCache(key, 'tor_offline', null, this.shortTtlMs);
         return { status: 'tor_offline', url: null };
       }
+      if (res.status === 403) {
+        this.bgPauseUntil = Date.now() + 60000;
+        this._setCache(key, 'blocked', null, this.shortTtlMs);
+        return { status: 'blocked', url: null };
+      }
       if (res.status === 429) {
         this.bgPauseUntil = Date.now() + 12000;
         if (priority && attempt === 0) {

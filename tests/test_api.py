@@ -1070,6 +1070,31 @@ async def test_full_pipeline():
                         + f"Content-Length: {len(bad_body)}\r\n\r\n".encode()
                     )
                     writer.write(hdr + bad_body)
+                elif req_path == "/host/93.66.40.62/image?p=443":
+                    writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")
+                elif req_path.startswith("/shodan/host/93.66.40.62"):
+                    import json as _json
+                    api_payload = _json.dumps({
+                        "ip_str": "93.66.40.62",
+                        "data": [
+                            {
+                                "port": 443,
+                                "opts": {
+                                    "screenshot": {
+                                        "data": base64.b64encode(JPEG_SOI_EOI).decode("ascii"),
+                                        "mime": "image/jpeg",
+                                    }
+                                },
+                            }
+                        ],
+                    }).encode("utf-8")
+                    hdr = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(api_payload)}\r\n\r\n".encode()
+                    )
+                    writer.write(hdr + api_payload)
                 else:
                     writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 await writer.drain()
@@ -1084,7 +1109,10 @@ async def test_full_pipeline():
         mock_shodan_srv = await asyncio.start_server(handle_mock_shodan_img, "127.0.0.1", 0)
         mock_shodan_port = mock_shodan_srv.sockets[0].getsockname()[1]
         orig_web_base = shodan_service.web_base_url
+        orig_api_base = shodan_service.base_url
+        orig_api_key = shodan_service.api_key
         shodan_service.web_base_url = f"http://127.0.0.1:{mock_shodan_port}"
+        shodan_service.base_url = f"http://127.0.0.1:{mock_shodan_port}"
         shodan_service.clear_preview_cache()
         try:
             # 18a. Valid JPEG screenshot via ip & port
@@ -1118,9 +1146,23 @@ async def test_full_pipeline():
             assert ssrf_prev_1.status_code == 403
             ssrf_prev_2 = await client.get("/api/proxy/preview", params={"ip": "localhost", "port": 80})
             assert ssrf_prev_2.status_code == 403
-            print("    -> Shodan preview proxy, TTL cache, HTML/login rejection, and SSRF protection verified")
+
+            # 18f. Upstream 403 Forbidden (VPS/Cloudflare block) returns 403 without API key,
+            # and falls back to official Shodan API (/shodan/host/{ip}) when API key is configured
+            shodan_service.api_key = None
+            shodan_service.clear_preview_cache()
+            prev_403 = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 443})
+            assert prev_403.status_code == 403 and prev_403.json().get("reason") == "upstream_forbidden"
+
+            shodan_service.api_key = "test-api-key"
+            prev_api_fb = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 443})
+            assert prev_api_fb.status_code == 200 and prev_api_fb.content == JPEG_SOI_EOI
+            print("    -> Shodan preview proxy, TTL cache, HTML/login rejection, 403/API fallback, and SSRF protection verified")
         finally:
+            await shodan_service.aclose()
             shodan_service.web_base_url = orig_web_base
+            shodan_service.base_url = orig_api_base
+            shodan_service.api_key = orig_api_key
             shodan_service.clear_preview_cache()
             mock_shodan_srv.close()
             await mock_shodan_srv.wait_closed()

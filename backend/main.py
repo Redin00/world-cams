@@ -907,6 +907,16 @@ async def proxy_shodan_preview(
             content={"available": False, "detail": "Shodan preview rate limit reached."},
         )
 
+    if status_code == 403:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "available": False,
+                "reason": "upstream_forbidden",
+                "detail": "Shodan blocked this server IP (403 Forbidden). Enable Tor Proxy or configure a Shodan API key with host access.",
+            },
+        )
+
     return JSONResponse(
         status_code=404,
         content={"available": False, "detail": "No Shodan screenshot available for this target."},
@@ -1854,6 +1864,7 @@ async def update_tor_config(
     """Enable/disable Tor proxy routing or update SOCKS5/ControlPort settings (Admin Only)."""
     check_admin_token(x_admin_token, request)
     try:
+        shodan_service.clear_preview_cache()
         return await tor_service.update_config(
             enabled=req.enabled,
             auto_rotate=req.auto_rotate,
@@ -1874,6 +1885,7 @@ async def rotate_tor_circuit(
 ):
     """Rotate the active Tor exit circuit (Admin Only)."""
     check_admin_token(x_admin_token, request)
+    shodan_service.clear_preview_cache()
     await tor_service.rotate_circuit(reason="manual_api", verify_ip=verify_ip)
     return await tor_service.get_status(verify_ip=verify_ip)
 
