@@ -109,13 +109,11 @@ class WorldMap {
     const product = esc(feed.product || 'IP Camera');
     const ipPort = `${esc(feed.ip)}:${esc(feed.port)}`;
     const loc = `${esc(feed.city || 'Unknown')}, ${esc(feed.country_code || 'XX')}`;
-    const torBadge = window.app?.torStatus?.enabled ? '<span class="map-preview-tor-tag">TOR</span>' : '';
-
     let mediaHtml = '';
     if (previewState.status === 'ok' && previewState.url) {
       mediaHtml = `
         <img class="map-preview-img" src="${previewState.url}" alt="${product}">
-        <span class="map-preview-badge">SHODAN${torBadge}</span>
+        <span class="map-preview-badge">SHODAN</span>
       `;
     } else if (previewState.status === 'loading') {
       mediaHtml = `
@@ -127,7 +125,7 @@ class WorldMap {
     } else if (previewState.status === 'tor_offline') {
       mediaHtml = `<div class="map-preview-empty"><span>Tor proxy offline (fail-closed)</span></div>`;
     } else if (previewState.status === 'blocked') {
-      mediaHtml = `<div class="map-preview-empty"><span>Shodan blocked VPS IP (403) &mdash; enable Tor or API key</span></div>`;
+      mediaHtml = `<div class="map-preview-empty"><span>Shodan blocked server IP (403)</span></div>`;
     } else if (previewState.status === 'rate_limited') {
       mediaHtml = `<div class="map-preview-empty"><span>Shodan rate limit reached</span></div>`;
     } else {
@@ -258,7 +256,7 @@ class WorldMap {
               const emptyMsg = res.status === 'tor_offline'
                 ? 'Tor proxy offline'
                 : (res.status === 'blocked'
-                  ? 'Shodan blocked VPS IP (403) — enable Tor or API key'
+                  ? 'Shodan blocked server IP (403)'
                   : (res.status === 'rate_limited' ? 'Shodan rate limit (retry shortly)' : 'No Shodan screenshot cached'));
               previewBox.innerHTML = `<span class="map-popup-preview-msg">${emptyMsg}</span>`;
               previewBox.classList.add('is-empty');

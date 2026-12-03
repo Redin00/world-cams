@@ -568,14 +568,8 @@ class CameraReconService:
         host_url = f"{self.base_url.rstrip('/')}/shodan/host/{urllib.parse.quote(str(ip), safe='')}"
         try:
             await self._wait_for_rate_limit()
-            async with await tor_service.create_http_client(
-                host_url,
-                verify=True,
-                timeout=10.0,
-                follow_redirects=False,
-                circuit_key=f"shodan_api_preview_{ip}",
-            ) as client:
-                resp = await client.get(host_url, params={"key": self.api_key})
+            client = self._get_preview_direct_client()
+            resp = await client.get(host_url, params={"key": self.api_key})
 
             if resp.status_code == 429:
                 return None, "", 429
@@ -636,9 +630,10 @@ class CameraReconService:
         """
         Fetch cached or live Shodan host screenshot from:
         https://www.shodan.io/host/{ip}/image?p={port}
+        Always uses the server/VPS direct IP (bypassing Tor, since preview lookups
+        only query Shodan and Cloudflare blocks Tor exit nodes with 403 Forbidden).
         Falls back to official Shodan API (/shodan/host/{ip}) if www.shodan.io
-        blocks VPS datacenter IPs (403) and SHODAN_API_KEY is configured.
-        Routes through Tor SOCKS5 when Tor is enabled (fail-closed).
+        returns 403 and SHODAN_API_KEY is configured.
         Returns (image_bytes, content_type, status_code).
         """
         cache_key = (str(ip), int(port))
@@ -651,12 +646,8 @@ class CameraReconService:
                     return img_bytes, ctype, st
                 self._preview_cache.pop(cache_key, None)
 
-        # If Tor is enabled, perform fail-closed check before coalescing or hitting cache misses
         base_web = (base_url_override or self.web_base_url).rstrip("/")
         target_url = f"{base_web}/host/{urllib.parse.quote(str(ip), safe='')}/image?p={int(port)}"
-        use_tor = tor_service.should_route_via_tor(target_url)
-        if use_tor:
-            await tor_service._require_socks_ready()
 
         # Coalesce concurrent identical requests when not using an override
         inflight = None if base_url_override else self._preview_inflight.get(cache_key)
@@ -664,8 +655,8 @@ class CameraReconService:
             return await inflight
 
         async def _do_fetch() -> Tuple[Optional[bytes], str, int]:
-            # If www.shodan.io recently returned 403 on this direct VPS IP, skip straight to official API fallback
-            if not base_url_override and not use_tor and time.monotonic() < self._web_preview_direct_blocked_until:
+            # If www.shodan.io recently returned 403 on this server/VPS IP, skip straight to official API fallback
+            if not base_url_override and time.monotonic() < self._web_preview_direct_blocked_until:
                 if self.api_key:
                     return await self._fetch_screenshot_via_shodan_api(ip, int(port))
                 return None, "", 403
@@ -695,84 +686,69 @@ class CameraReconService:
                             await asyncio.sleep(wait_s)
                         self._last_preview_fetch_ts = time.monotonic()
 
-                tor_client: Optional[httpx.AsyncClient] = None
-                if use_tor:
-                    tor_client = await tor_service.create_http_client(
-                        curr_url,
-                        verify=True,
-                        timeout=8.0,
-                        follow_redirects=False,
-                        circuit_key=f"shodan_preview_{ip}_{port}",
-                    )
-                    client = tor_client
-                else:
-                    client = self._get_preview_direct_client()
+                client = self._get_preview_direct_client()
 
-                try:
-                    resp = None
-                    for _ in range(3):
-                        resp = await client.get(curr_url, headers=headers)
-                        if resp.status_code in (301, 302, 303, 307, 308):
-                            loc = resp.headers.get("location", "")
-                            if not loc:
-                                return None, "", 404
-                            next_url = urllib.parse.urljoin(curr_url, loc)
-                            np = urllib.parse.urlparse(next_url)
-                            if np.scheme not in allowed_schemes or not np.hostname:
-                                return None, "", 404
-                            # Shodan redirects unauthenticated/missing previews to /login or /account
-                            if any(tok in (np.path or "").lower() for tok in ("/login", "/account", "/register")):
-                                if not base_url_override:
-                                    self._put_preview_cache(cache_key, 404, None, "", 180.0)
-                                return None, "", 404
+                resp = None
+                for _ in range(3):
+                    resp = await client.get(curr_url, headers=headers)
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location", "")
+                        if not loc:
+                            return None, "", 404
+                        next_url = urllib.parse.urljoin(curr_url, loc)
+                        np = urllib.parse.urlparse(next_url)
+                        if np.scheme not in allowed_schemes or not np.hostname:
+                            return None, "", 404
+                        # Shodan redirects unauthenticated/missing previews to /login or /account
+                        if any(tok in (np.path or "").lower() for tok in ("/login", "/account", "/register")):
                             if not base_url_override:
-                                try:
-                                    ip_obj = ipaddress.ip_address(np.hostname)
-                                    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
-                                        return None, "", 403
-                                except ValueError:
-                                    if np.hostname.lower() in ("localhost", "metadata.google.internal"):
-                                        return None, "", 403
-                            curr_url = next_url
-                            continue
-                        break
-
-                    if resp is None:
-                        return None, "", 404
-
-                    if resp.status_code == 429:
-                        return None, "", 429
-
-                    if resp.status_code == 403:
-                        logger.info(f"www.shodan.io returned 403 Forbidden for {ip}:{port} (likely VPS/Cloudflare IP block)")
-                        if not use_tor and not base_url_override:
-                            self._web_preview_direct_blocked_until = time.monotonic() + 300.0
-                        if self.api_key and not base_url_override:
-                            return await self._fetch_screenshot_via_shodan_api(ip, int(port))
-                        return None, "", 403
-
-                    if resp.status_code != 200:
-                        if not base_url_override and resp.status_code in (404, 410):
-                            self._put_preview_cache(cache_key, 404, None, "", 300.0)
-                        return None, "", 404
-
-                    raw_bytes = resp.content
-                    if len(raw_bytes) > max_bytes:
-                        return None, "", 404
-
-                    raw_ctype = resp.headers.get("content-type", "")
-                    safe_ctype = self._detect_valid_image_type(raw_bytes, raw_ctype)
-                    if not safe_ctype:
+                                self._put_preview_cache(cache_key, 404, None, "", 180.0)
+                            return None, "", 404
                         if not base_url_override:
-                            self._put_preview_cache(cache_key, 404, None, "", 180.0)
-                        return None, "", 404
+                            try:
+                                ip_obj = ipaddress.ip_address(np.hostname)
+                                if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+                                    return None, "", 403
+                            except ValueError:
+                                if np.hostname.lower() in ("localhost", "metadata.google.internal"):
+                                    return None, "", 403
+                        curr_url = next_url
+                        continue
+                    break
 
+                if resp is None:
+                    return None, "", 404
+
+                if resp.status_code == 429:
+                    return None, "", 429
+
+                if resp.status_code == 403:
+                    logger.info(f"www.shodan.io returned 403 Forbidden for {ip}:{port}")
                     if not base_url_override:
-                        self._put_preview_cache(cache_key, 200, raw_bytes, safe_ctype, 1800.0)
-                    return raw_bytes, safe_ctype, 200
-                finally:
-                    if tor_client is not None:
-                        await tor_client.aclose()
+                        self._web_preview_direct_blocked_until = time.monotonic() + 300.0
+                    if self.api_key and not base_url_override:
+                        return await self._fetch_screenshot_via_shodan_api(ip, int(port))
+                    return None, "", 403
+
+                if resp.status_code != 200:
+                    if not base_url_override and resp.status_code in (404, 410):
+                        self._put_preview_cache(cache_key, 404, None, "", 300.0)
+                    return None, "", 404
+
+                raw_bytes = resp.content
+                if len(raw_bytes) > max_bytes:
+                    return None, "", 404
+
+                raw_ctype = resp.headers.get("content-type", "")
+                safe_ctype = self._detect_valid_image_type(raw_bytes, raw_ctype)
+                if not safe_ctype:
+                    if not base_url_override:
+                        self._put_preview_cache(cache_key, 404, None, "", 180.0)
+                    return None, "", 404
+
+                if not base_url_override:
+                    self._put_preview_cache(cache_key, 200, raw_bytes, safe_ctype, 1800.0)
+                return raw_bytes, safe_ctype, 200
             except HTTPException:
                 raise
             except Exception as e:

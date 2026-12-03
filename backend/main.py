@@ -861,7 +861,8 @@ async def proxy_shodan_preview(
     """
     Proxy & cache Shodan host screenshot previews:
     https://www.shodan.io/host/{ip}/image?p={port}
-    Routes through Tor SOCKS5 when enabled (fail-closed) and strips non-image payloads.
+    Always uses the server/VPS direct IP (bypasses Tor since preview lookups
+    only query Shodan and Cloudflare blocks Tor exit nodes with 403).
     """
     target_ip = ip
     target_port = port
@@ -893,7 +894,7 @@ async def proxy_shodan_preview(
             headers={
                 "X-Content-Type-Options": "nosniff",
                 "X-Preview-Source": "shodan",
-                "X-Tor-Routed": "true" if tor_service.enabled else "false",
+                "X-Tor-Routed": "false",
                 "Content-Security-Policy": (
                     "default-src 'none'; img-src 'self' data:; "
                     "script-src 'none'; style-src 'none'; object-src 'none'; sandbox"
@@ -913,7 +914,7 @@ async def proxy_shodan_preview(
             content={
                 "available": False,
                 "reason": "upstream_forbidden",
-                "detail": "Shodan blocked this server IP (403 Forbidden). Enable Tor Proxy or configure a Shodan API key with host access.",
+                "detail": "Shodan blocked this server IP (403 Forbidden). Configure a Shodan API key with host access for API fallback.",
             },
         )
 

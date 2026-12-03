@@ -1279,7 +1279,7 @@ class AppController {
       } else if (state.status === 'tor_offline') {
         this.feedHoverPreviewState.innerHTML = '<span>Tor proxy offline (fail-closed)</span>';
       } else if (state.status === 'blocked') {
-        this.feedHoverPreviewState.innerHTML = '<span>Shodan blocked VPS IP (403) — enable Tor or API key</span>';
+        this.feedHoverPreviewState.innerHTML = '<span>Shodan blocked server IP (403)</span>';
       } else if (state.status === 'rate_limited') {
         this.feedHoverPreviewState.innerHTML = '<span>Shodan rate limit reached</span>';
       } else {
