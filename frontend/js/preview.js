@@ -92,7 +92,7 @@ class ShodanPreviewManager {
   cancelBackgroundJobs() {
     const kept = [];
     for (const job of this.queue) {
-      if (job.priority) {
+      if (job.priority || job.isLocalDb) {
         kept.push(job);
       } else {
         job.resolve({ status: 'cancelled', url: null });
@@ -113,7 +113,7 @@ class ShodanPreviewManager {
     const nextJob = this.queue[0];
     const now = Date.now();
 
-    if (!nextJob.priority) {
+    if (!nextJob.priority && !nextJob.isLocalDb) {
       if (now < this.bgPauseUntil) {
         this.drainTimer = setTimeout(() => this._drainQueue(), Math.min(2000, this.bgPauseUntil - now));
         return;
@@ -127,7 +127,7 @@ class ShodanPreviewManager {
 
     const job = this.queue.shift();
     this.activeCount++;
-    this._executeFetch(job.feed, job.key, job.priority)
+    this._executeFetch(job.feed, job.key, job.priority, 0, job.isLocalDb)
       .then(job.resolve)
       .catch(() => job.resolve({ status: 'none', url: null }))
       .finally(() => {
@@ -136,8 +136,10 @@ class ShodanPreviewManager {
       });
   }
 
-  async _executeFetch(feed, key, priority = false, attempt = 0) {
-    this.lastNetworkAt = Date.now();
+  async _executeFetch(feed, key, priority = false, attempt = 0, isLocalDb = false) {
+    if (!isLocalDb) {
+      this.lastNetworkAt = Date.now();
+    }
     try {
       const res = await fetch(this.buildApiUrl(feed));
       if (res.ok) {
@@ -148,6 +150,7 @@ class ShodanPreviewManager {
         }
         const blob = await res.blob();
         const blobUrl = URL.createObjectURL(blob);
+        if (feed) feed.has_preview = true;
         this._setCache(key, 'ok', blobUrl, this.positiveTtlMs);
         return { status: 'ok', url: blobUrl };
       }
@@ -189,11 +192,12 @@ class ShodanPreviewManager {
     }
 
     const priority = Boolean(options.priority);
+    const isLocalDb = Boolean(feed.has_preview);
     const promise = new Promise((resolve) => {
-      const job = { feed, key, priority, resolve };
-      if (priority) {
-        // Insert before non-priority background jobs while keeping priority FIFO order
-        const firstBgIdx = this.queue.findIndex((j) => !j.priority);
+      const job = { feed, key, priority, isLocalDb, resolve };
+      if (priority || isLocalDb) {
+        // Prioritize user hovers and zero-cost local SQLite DB preview reads ahead of external Shodan fetches
+        const firstBgIdx = this.queue.findIndex((j) => !j.priority && !j.isLocalDb);
         if (firstBgIdx === -1) {
           this.queue.push(job);
         } else {

@@ -185,7 +185,7 @@ class StreamPlayer {
         if (this.snapshotEl) this.snapshotEl.style.display = 'none';
         if (this.webrtcFrame) this.webrtcFrame.style.display = 'none';
         if (this.videoEl) this.videoEl.style.display = 'block';
-      } else if (state.includes('OFFLINE') || state.includes('UNREACHABLE')) {
+      } else if (state.includes('OFFLINE') || state.includes('UNREACHABLE') || state.startsWith('TOR EXIT')) {
         // Show clear non-spinning offline reason banner so port-check / offline errors are always visible
         if (this.webrtcFrame) this.webrtcFrame.style.display = 'none';
         if (this.videoEl) this.videoEl.style.display = 'none';
@@ -275,6 +275,20 @@ class StreamPlayer {
           if (this.webConsoleDisplay) this.webConsoleDisplay.style.display = 'none';
           if (this.snapshotEl) {
             this.snapshotEl.style.display = 'block';
+            this.snapshotEl.onload = () => {
+              if (this.activeFeedId !== targetId) return;
+              this.isSnapshotLoaded = true;
+              this.markFeedAvailable(feed);
+            };
+            this.snapshotEl.onerror = () => {
+              if (this.activeFeedId !== targetId) return;
+              this.isSnapshotLoaded = false;
+              const offMsg = 'Extracted portal media stream closed or unreachable.';
+              this.setStatus('OFFLINE', offMsg);
+              if (this.techProto) this.techProto.textContent = `Port ${portNum} Unreachable (Offline)`;
+              this.markFeedUnavailable(feed);
+              window.app?.scheduleRandomSkipOnUnreachable?.(targetId, offMsg);
+            };
             this.snapshotEl.src = `/api/proxy/stream?feed_id=${encodedId}&_ts=${Date.now()}`;
           }
           this.setStatus(`LIVE ${protoLabel} (EXTRACTED)`);
@@ -282,6 +296,14 @@ class StreamPlayer {
             this.techProto.textContent = `Extracted ${protoLabel} Stream from Isolated Portal`;
           }
           return;
+        }
+
+        if (data.availability_status) {
+          feed.availability_status = data.availability_status;
+          window.app?.updateFeedAvailability?.(feed.id, data.availability_status);
+        }
+        if (data.reachable && data.status_code >= 200 && data.status_code < 500) {
+          this.markFeedAvailable(feed, data.availability_status === 'available');
         }
 
         if (this.webConsoleTitle && data.portal_title) {
@@ -305,6 +327,28 @@ class StreamPlayer {
         this.setStatus('TOR PROXY OFFLINE', errDetail);
         if (this.webConsoleSourceCode) {
           this.webConsoleSourceCode.textContent = `[FAIL-CLOSED 503] ${errDetail}`;
+        }
+      } else if (res.status === 502) {
+        let errJson = null;
+        try {
+          errJson = await res.json();
+        } catch (_) {}
+        if (errJson?.availability_status) {
+          feed.availability_status = errJson.availability_status;
+          window.app?.updateFeedAvailability?.(feed.id, errJson.availability_status);
+        }
+        const detailMsg = errJson?.detail || 'Portal unreachable or connection refused by remote camera.';
+        if (errJson?.tor_exit_rejected && errJson?.availability_status !== 'unavailable') {
+          this.setStatus('TOR EXIT BLOCKED', detailMsg);
+          if (this.techProto) this.techProto.textContent = `Port ${portNum} Blocked by Tor Exit Policy`;
+        } else {
+          this.setStatus('OFFLINE', detailMsg);
+          if (this.techProto) this.techProto.textContent = `Port ${portNum} Unreachable (Offline)`;
+          this.markFeedUnavailable(feed, errJson?.availability_status === 'unavailable');
+          window.app?.scheduleRandomSkipOnUnreachable?.(targetId, detailMsg);
+        }
+        if (this.webConsoleSourceCode) {
+          this.webConsoleSourceCode.textContent = detailMsg;
         }
       } else {
         if (this.webConsoleSourceCode) {
@@ -387,6 +431,7 @@ class StreamPlayer {
     this.telemetryToken = (this.telemetryToken || 0) + 1;
     this.isSnapshotLoaded = false;
     this.currentFeedTorRouted = false;
+    this.reportedAvailabilityState = null;
     this.isHlsMode = false;
     this.activeStreamData = null;
     this.activeHlsPath = null;
@@ -486,6 +531,10 @@ class StreamPlayer {
       if (playRes.ok) {
         streamInfo = await playRes.json();
         this.currentFeedTorRouted = Boolean(streamInfo.tor_routed);
+        if (streamInfo.availability_status) {
+          feed.availability_status = streamInfo.availability_status;
+          window.app?.updateFeedAvailability?.(feed.id, streamInfo.availability_status);
+        }
       }
     } catch (e) {
       if (e.name === 'AbortError') return;
@@ -505,9 +554,17 @@ class StreamPlayer {
         this.snapshotEl.onerror = null;
         this.snapshotEl.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
       }
+      if (streamInfo.stream_type === 'tor_exit_rejected' && streamInfo.availability_status !== 'unavailable') {
+        const torBlockMsg = streamInfo.message || `Port ${portNum} blocked by Tor exit policy — try rotating circuit.`;
+        this.setStatus('TOR EXIT BLOCKED', torBlockMsg);
+        if (this.techProto) this.techProto.textContent = `Port ${portNum} Blocked by Tor Exit Policy`;
+        window.app?.scheduleRandomSkipOnUnreachable?.(targetId, torBlockMsg);
+        return;
+      }
       const offlineMsg = streamInfo.message || `${protoLabel} camera port ${portNum} unreachable or IP changed.`;
       this.setStatus('OFFLINE', offlineMsg);
       if (this.techProto) this.techProto.textContent = `Port ${portNum} Unreachable (Offline / IP Changed)`;
+      this.markFeedUnavailable(feed, streamInfo.availability_status === 'unavailable');
       window.app?.scheduleRandomSkipOnUnreachable?.(targetId, offlineMsg);
       return;
     }
@@ -534,6 +591,7 @@ class StreamPlayer {
       if (this.webConsoleDisplay) this.webConsoleDisplay.style.display = 'none';
       this.snapshotEl.style.display = 'block';
       this.setStatus(`LIVE ${protoLabel}`);
+      this.markFeedAvailable(feed);
       if (this.techProto) {
         this.techProto.textContent = isContinuousMjpeg
           ? `${protoLabel}/MJPEG Isolated Stream (Port ${portNum})${torTag}`
@@ -551,6 +609,7 @@ class StreamPlayer {
         const offlineMsg = `${protoLabel} camera port ${portNum} closed or stream unavailable.`;
         this.setStatus('OFFLINE', offlineMsg);
         if (this.techProto) this.techProto.textContent = `Port ${portNum} Unreachable (Offline)`;
+        this.markFeedUnavailable(feed);
         window.app?.scheduleRandomSkipOnUnreachable?.(targetId, offlineMsg);
       }
     };
@@ -566,6 +625,39 @@ class StreamPlayer {
         }
       }
     }, 2500);
+  }
+
+  reportFeedAvailability(feed, targetStatus, alreadyPersistedOnServer = false) {
+    if (!feed || !feed.id) return;
+    if (targetStatus !== 'available' && targetStatus !== 'unavailable') return;
+    const wasSameLocally = feed.availability_status === targetStatus;
+    feed.availability_status = targetStatus;
+    window.app?.updateFeedAvailability?.(feed.id, targetStatus);
+
+    const alreadyReportedSame = (
+      this.reportedAvailabilityState
+      && this.reportedAvailabilityState.feedId === feed.id
+      && this.reportedAvailabilityState.status === targetStatus
+    );
+    if (alreadyPersistedOnServer || alreadyReportedSame || (targetStatus === 'available' && wasSameLocally)) {
+      return;
+    }
+
+    this.reportedAvailabilityState = { feedId: feed.id, status: targetStatus };
+    fetch(`/api/feeds/${encodeURIComponent(feed.id)}/availability`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ availability_status: targetStatus }),
+      keepalive: true
+    }).catch(() => {});
+  }
+
+  markFeedUnavailable(feed, alreadyPersistedOnServer = false) {
+    this.reportFeedAvailability(feed, 'unavailable', alreadyPersistedOnServer);
+  }
+
+  markFeedAvailable(feed, alreadyPersistedOnServer = false) {
+    this.reportFeedAvailability(feed, 'available', alreadyPersistedOnServer);
   }
 
   async retryWithDefaultCredentials(feed) {
@@ -717,6 +809,8 @@ class StreamPlayer {
       if (this.activeFeedId !== targetId) return;
       if (this.badgeEl && this.badgeEl.textContent.includes('CONNECTING')) {
         console.warn('RTSP stream negotiation timeout. Attempting automated subpath resolution...');
+        let exitBlockedByTor = false;
+        let serverAvailStatus = null;
         if (!this.hasAutoResolved) {
           this.hasAutoResolved = true;
           this.setStatus('CONNECTING', `Retrying RTSP default credentials for ${feed.product || 'vendor'}...`);
@@ -750,6 +844,12 @@ class StreamPlayer {
             if (probeRes.ok) {
               const resData = await probeRes.json();
               if (this.activeFeedId !== targetId) return;
+              exitBlockedByTor = Boolean(resData.tor_exit_rejected);
+              serverAvailStatus = resData.availability_status || null;
+              if (serverAvailStatus) {
+                feed.availability_status = serverAvailStatus;
+                window.app?.updateFeedAvailability?.(feed.id, serverAvailStatus);
+              }
 
               if (resData.resolved) {
                 feed.rtsp_url = resData.stream_url;
@@ -773,10 +873,16 @@ class StreamPlayer {
         if (this.isSnapshotLoaded && hasLiveSnapshot) {
           this.setStatus('SNAPSHOT (RTSP BLOCKED)', `Camera accessible via HTTP, but RTSP port ${portNum} filtered.`);
           if (this.techProto) this.techProto.textContent = `HTTP Snapshot (RTSP ${portNum} Filtered by Firewall)`;
+        } else if (exitBlockedByTor && serverAvailStatus !== 'unavailable') {
+          const torBlockMsg = `Port ${portNum} blocked by Tor exit policy — try rotating circuit.`;
+          this.setStatus('TOR EXIT BLOCKED', torBlockMsg);
+          if (this.techProto) this.techProto.textContent = `Port ${portNum} Blocked by Tor Exit Policy`;
+          window.app?.scheduleRandomSkipOnUnreachable?.(targetId, torBlockMsg);
         } else {
           const timeoutMsg = `Remote RTSP port ${portNum} not responding.`;
           this.setStatus('OFFLINE', timeoutMsg);
           if (this.techProto) this.techProto.textContent = `WAN Port ${portNum} Unreachable`;
+          this.markFeedUnavailable(feed, serverAvailStatus === 'unavailable');
           window.app?.scheduleRandomSkipOnUnreachable?.(targetId, timeoutMsg);
         }
       }
@@ -823,6 +929,10 @@ class StreamPlayer {
       if (this.activeFeedId !== targetId) return;
       this.currentFeedTorRouted = Boolean(streamData.tor_routed);
       this.currentFeedTorCircuit = streamData.tor_circuit_id || '';
+      if (streamData.availability_status) {
+        feed.availability_status = streamData.availability_status;
+        window.app?.updateFeedAvailability?.(feed.id, streamData.availability_status);
+      }
 
       console.log('Stream route response:', streamData);
 
@@ -850,9 +960,17 @@ class StreamPlayer {
           this.snapshotEl.onerror = null;
           this.snapshotEl.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
         }
+        if (streamData.stream_type === 'tor_exit_rejected' && streamData.availability_status !== 'unavailable') {
+          const torBlockMsg = streamData.message || `Port ${portNum} blocked by Tor exit policy — try rotating circuit.`;
+          this.setStatus('TOR EXIT BLOCKED', torBlockMsg);
+          if (this.techProto) this.techProto.textContent = `Port ${portNum} Blocked by Tor Exit Policy`;
+          window.app?.scheduleRandomSkipOnUnreachable?.(targetId, torBlockMsg);
+          return;
+        }
         const offlineMsg = streamData.message || `Port ${portNum} unreachable — camera offline or IP changed.`;
         this.setStatus('OFFLINE', offlineMsg);
         if (this.techProto) this.techProto.textContent = `Port ${portNum} Unreachable (Offline / IP Changed)`;
+        this.markFeedUnavailable(feed, streamData.availability_status === 'unavailable');
         window.app?.scheduleRandomSkipOnUnreachable?.(targetId, offlineMsg);
         return;
       }
@@ -968,6 +1086,7 @@ class StreamPlayer {
         } else {
           const errMsg = msg || 'HLS stream interrupted or camera disconnected.';
           this.setStatus('RTSP OFFLINE', errMsg);
+          this.markFeedUnavailable(feed);
           window.app?.scheduleRandomSkipOnUnreachable?.(targetId, errMsg);
         }
       };
@@ -1384,6 +1503,7 @@ class StreamPlayer {
                   const stallMsg = 'HLS muxer unavailable or camera stopped transmitting keyframes.';
                   this.setStatus('RTSP OFFLINE', stallMsg);
                   if (this.techProto) this.techProto.textContent = 'HLS Muxer Unavailable';
+                  this.markFeedUnavailable(feed);
                   window.app?.scheduleRandomSkipOnUnreachable?.(targetId, stallMsg);
                 }
                 return;
@@ -1406,6 +1526,9 @@ class StreamPlayer {
                 playbackStarted = true;
                 if (targetHlsPath.endsWith('_aac')) aacSwitched = true;
               }
+              if (playbackStarted && status.bytes_received > 0) {
+                this.markFeedAvailable(feed);
+              }
             } else {
               if (this.overlayEl) this.overlayEl.style.display = 'none';
               if (this.snapshotEl) this.snapshotEl.style.display = 'none';
@@ -1417,6 +1540,9 @@ class StreamPlayer {
                 playbackStarted = true;
                 playbackStartedAt = now;
                 this.attachWebRtcStream(streamName, targetId, feed, isAltRtsp);
+              }
+              if (playbackStarted && status.bytes_received > 0) {
+                this.markFeedAvailable(feed);
               }
             }
 
@@ -1481,6 +1607,8 @@ class StreamPlayer {
         if (this.activeFeedId !== targetId || this.telemetryToken !== token) return;
 
         console.warn('RTSP stream not ready after verification window. Probing alternative vendor paths...');
+        let exitBlockedByTor = false;
+        let serverAvailStatus = null;
         if (!this.hasAutoResolved) {
           this.hasAutoResolved = true;
           this.setStatus('CONNECTING', 'RTSP stream unverified. Retrying vendor credentials...');
@@ -1513,6 +1641,12 @@ class StreamPlayer {
             if (probeRes.ok) {
               const resData = await probeRes.json();
               if (this.activeFeedId !== targetId) return;
+              exitBlockedByTor = Boolean(resData.tor_exit_rejected);
+              serverAvailStatus = resData.availability_status || null;
+              if (serverAvailStatus) {
+                feed.availability_status = serverAvailStatus;
+                window.app?.updateFeedAvailability?.(feed.id, serverAvailStatus);
+              }
               if (resData.resolved) {
                 feed.rtsp_url = resData.stream_url;
                 if (resData.protocol === 'http' || resData.protocol === 'https') {
@@ -1538,11 +1672,18 @@ class StreamPlayer {
           }
           this.setStatus('SNAPSHOT (RTSP BLOCKED)', `Camera accessible via HTTP, but RTSP port ${feed.port} not delivering frames.`);
           if (this.techProto) this.techProto.textContent = `HTTP Snapshot Active (RTSP ${feed.port} Filtered/Stalled)`;
+        } else if (exitBlockedByTor && serverAvailStatus !== 'unavailable') {
+          if (this.webrtcFrame) this.webrtcFrame.style.display = 'none';
+          const torBlockMsg = `Port ${feed.port} blocked by Tor exit policy — try rotating circuit.`;
+          this.setStatus('TOR EXIT BLOCKED', torBlockMsg);
+          if (this.techProto) this.techProto.textContent = `Port ${feed.port} Blocked by Tor Exit Policy`;
+          window.app?.scheduleRandomSkipOnUnreachable?.(targetId, torBlockMsg);
         } else {
           if (this.webrtcFrame) this.webrtcFrame.style.display = 'none';
           const noFrameMsg = `Remote camera on port ${feed.port} not transmitting frames.`;
           this.setStatus('RTSP OFFLINE', noFrameMsg);
           if (this.techProto) this.techProto.textContent = `Port ${feed.port} Host Unreachable / Filtered`;
+          this.markFeedUnavailable(feed, serverAvailStatus === 'unavailable');
           window.app?.scheduleRandomSkipOnUnreachable?.(targetId, noFrameMsg);
         }
         return;

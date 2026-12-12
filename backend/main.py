@@ -1,9 +1,11 @@
+import asyncio
 import os
 import re
 import html
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse, urljoin, quote
 
@@ -15,12 +17,20 @@ from sqlalchemy import select, func, or_, and_, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import settings, get_legacy_ssl_context
-from backend.database import get_db, init_db, CameraFeedModel
+from backend.database import (
+    get_db,
+    init_db,
+    CameraFeedModel,
+    get_stored_preview,
+    upsert_stored_preview,
+    get_stored_preview_endpoints,
+    delete_stored_previews_for_endpoints,
+)
 from backend.models import (
     CameraFeedResponse, CameraFeedCreate, CameraFeedUpdate, BatchDeleteRequest,
     FilterQuery, FacetSummary, FacetItem,
     StreamStartRequest, StreamResponse, ResolveRtspRequest, ResolveRtspResponse,
-    RetryCredentialsRequest, RetryCredentialsResponse,
+    RetryCredentialsRequest, RetryCredentialsResponse, FeedAvailabilityUpdate,
     ShodanSearchQuery, ShodanKeyRequest,
     EducationArticle,
     TorConfigRequest, TorStatusResponse
@@ -45,7 +55,7 @@ from backend.services.mediamtx_service import mediamtx_service
 from backend.services.shodan_service import shodan_service
 from backend.services.education_service import get_education_articles, get_checklist_items
 from backend.services.rtsp_resolver import rtsp_resolver
-from backend.services.tor_service import tor_service
+from backend.services.tor_service import tor_service, TorSocksConnectError
 
 # Configure logging (keep third-party libraries at INFO/WARNING so aiosqlite/asyncio don't spam)
 logging.basicConfig(
@@ -144,7 +154,7 @@ async def list_feeds(
     auth_status: Optional[str] = Query(None, max_length=64, description="Auth status (unauthenticated, default_creds, etc.)"),
     search: Optional[str] = Query(None, max_length=120, description="Full-text search keyword"),
     is_favorite: Optional[bool] = Query(None, description="Filter favorites (Admin Only)"),
-    limit: int = Query(25000, ge=1, le=50000),
+    limit: int = Query(50000, ge=1, le=100000),
     offset: int = Query(0, ge=0),
     x_admin_token: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
@@ -155,7 +165,7 @@ async def list_feeds(
 
     # Ensure all cameras load even if an older cached browser sends limit=100
     if limit < 1000:
-        limit = 25000
+        limit = 50000
 
     query = select(CameraFeedModel)
     conditions = []
@@ -203,14 +213,21 @@ async def list_feeds(
     total_res = await db.execute(count_query)
     total = total_res.scalar() or 0
 
-    # Pagination
-    query = query.offset(offset).limit(limit)
+    # Sort newest scans first so fresh feeds appear on early pages ahead of stale dynamic IPs
+    query = query.order_by(
+        func.coalesce(CameraFeedModel.last_seen, "").desc(),
+        CameraFeedModel.created_at.desc(),
+        CameraFeedModel.id.asc(),
+    ).offset(offset).limit(limit)
     res = await db.execute(query)
     records = res.scalars().all()
+
+    stored_preview_endpoints = await get_stored_preview_endpoints(db)
 
     items = []
     for record in records:
         d = record.to_dict()
+        d["has_preview"] = (record.ip, int(record.port or 0)) in stored_preview_endpoints
         if not is_admin:
             d["is_favorite"] = False
         items.append(d)
@@ -230,6 +247,7 @@ async def get_random_feed(x_admin_token: Optional[str] = Header(None), db: Async
     if not record:
         raise HTTPException(status_code=404, detail="No camera feeds available in database")
     d = record.to_dict()
+    d["has_preview"] = (await get_stored_preview(db, record.ip, int(record.port or 0))) is not None
     if not verify_admin_token_constant_time(x_admin_token):
         d["is_favorite"] = False
     return d
@@ -242,6 +260,7 @@ async def get_feed(feed_id: str, x_admin_token: Optional[str] = Header(None), db
     if not record:
         raise HTTPException(status_code=404, detail="Camera feed not found")
     d = record.to_dict()
+    d["has_preview"] = (await get_stored_preview(db, record.ip, int(record.port or 0))) is not None
     if not verify_admin_token_constant_time(x_admin_token):
         d["is_favorite"] = False
     return d
@@ -273,6 +292,26 @@ async def update_feed(
     await db.commit()
     await db.refresh(record)
     return record.to_dict()
+
+@app.post("/api/feeds/{feed_id}/availability")
+async def report_feed_availability(
+    feed_id: str,
+    payload: FeedAvailabilityUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist runtime-detected camera unavailability reported by player/proxy checks."""
+    safe_id = validate_safe_identifier(feed_id, "feed_id")
+    res = await db.execute(select(CameraFeedModel).where(CameraFeedModel.id == safe_id))
+    record = res.scalar_one_or_none()
+    if not record:
+        raise HTTPException(status_code=404, detail="Camera feed not found")
+    if _is_demo_camera_target(record.ip) or _is_demo_camera_target(record.rtsp_url):
+        return {
+            "feed_id": record.id,
+            "availability_status": record.availability_status or "unknown",
+        }
+    new_status = await _set_feed_availability(db, record, payload.availability_status)
+    return {"feed_id": record.id, "availability_status": new_status}
 
 def check_admin_token(x_admin_token: Optional[str], request: Optional[Request] = None):
     """Validate administrator access token with constant-time comparison and brute-force lockout."""
@@ -315,8 +354,10 @@ async def delete_feed(
         raise HTTPException(status_code=404, detail="Camera feed not found")
 
     cam_identifier = f"{record.ip}:{record.port}"
+    del_ip, del_port = record.ip, int(record.port or 0)
     await db.delete(record)
     await db.commit()
+    await delete_stored_previews_for_endpoints(db, [(del_ip, del_port)])
     logger.info(f"Admin deleted camera feed {safe_id} [{cam_identifier}].")
     return {
         "status": "deleted",
@@ -340,9 +381,14 @@ async def batch_delete_feeds(
         return {"status": "success", "deleted_count": 0, "message": "No feed IDs provided"}
 
     safe_ids = [validate_safe_identifier(fid, "feed_id") for fid in payload.feed_ids[:5000]]
+    ep_res = await db.execute(
+        select(CameraFeedModel.ip, CameraFeedModel.port).where(CameraFeedModel.id.in_(safe_ids))
+    )
+    deleted_endpoints = [(r[0], int(r[1])) for r in ep_res.all() if r[0] and r[1] is not None]
     stmt = delete(CameraFeedModel).where(CameraFeedModel.id.in_(safe_ids))
     res = await db.execute(stmt)
     await db.commit()
+    await delete_stored_previews_for_endpoints(db, deleted_endpoints)
     deleted_count = res.rowcount or 0
     logger.info(f"Admin batch-deleted {deleted_count} camera feeds.")
     return {
@@ -458,6 +504,42 @@ def _format_port_unreachable_reason(reason_code: str) -> str:
     }.get(reason_code, "port unreachable")
 
 
+def _is_tor_exit_rejected_error(exc: Optional[BaseException]) -> bool:
+    if isinstance(exc, TorSocksConnectError) and getattr(exc, "reply_code", None) == 2:
+        return True
+    msg = str(exc or "").lower()
+    return "reply code 2" in msg or "tor_exit_rejected" in msg
+
+
+async def _set_feed_availability(
+    db: AsyncSession,
+    feed: Optional[CameraFeedModel],
+    status_value: str,
+) -> str:
+    if not feed or status_value not in ("unknown", "available", "unavailable"):
+        return status_value if status_value in ("unknown", "available", "unavailable") else "unknown"
+    prev_status = feed.availability_status or "unknown"
+    feed.availability_status = status_value
+    feed.availability_checked_at = datetime.now(timezone.utc).isoformat()
+    await db.commit()
+    logger.debug(f"[AVAILABILITY] {feed.id} ({feed.ip}:{feed.port}): {prev_status} -> {status_value}")
+    return status_value
+
+
+async def _mark_feed_available_if_needed(
+    db: AsyncSession,
+    feed: Optional[CameraFeedModel],
+    current_status: Optional[str] = None,
+) -> str:
+    """Promote feed availability to 'available' once a live probe or stream succeeds."""
+    if not feed:
+        return current_status or "unknown"
+    status = current_status or feed.availability_status or "unknown"
+    if status != "available" and not _is_demo_camera_target(feed.ip):
+        return await _set_feed_availability(db, feed, "available")
+    return status
+
+
 @app.post("/api/streams/play", response_model=StreamResponse)
 async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSession = Depends(get_db)):
     """
@@ -493,6 +575,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
 
     # Fast TCP Port Reachability Pre-Flight (Direct or Tor SOCKS5):
     # Immediately abort when a camera's IP has changed or its target port (554, 80, 443, 8080, etc.) is unreachable.
+    internetdb_status: Optional[str] = None
     preflight_ip = None
     preflight_port = None
     if feed and is_web_camera_port(feed.port) and rtsp_url and rtsp_url.startswith("rtsp://"):
@@ -523,16 +606,47 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
     ):
         import time as _t
         _pf_t0 = _t.monotonic()
-        port_ok, port_reason = await tor_service.check_port_reachable(
-            preflight_ip,
-            preflight_port,
-            circuit_key=f"{preflight_ip}:{preflight_port}",
-        )
+        if feed:
+            (port_ok, port_reason), internetdb_status = await asyncio.gather(
+                tor_service.check_port_reachable(
+                    preflight_ip,
+                    preflight_port,
+                    circuit_key=f"{preflight_ip}:{preflight_port}",
+                ),
+                shodan_service.check_internetdb_port(preflight_ip, preflight_port),
+            )
+        else:
+            port_ok, port_reason = await tor_service.check_port_reachable(
+                preflight_ip,
+                preflight_port,
+                circuit_key=f"{preflight_ip}:{preflight_port}",
+            )
+            internetdb_status = None
         _pf_ms = int((_t.monotonic() - _pf_t0) * 1000)
         if await request.is_disconnected():
             raise HTTPException(status_code=499, detail="Client disconnected")
+
+        if feed:
+            new_avail: Optional[str] = None
+            if not port_ok and port_reason != "tor_exit_rejected":
+                new_avail = "unavailable"
+            elif not port_ok and port_reason == "tor_exit_rejected" and internetdb_status == "unavailable":
+                new_avail = "unavailable"
+            elif internetdb_status == "available" and port_ok:
+                new_avail = "available"
+            if new_avail is not None:
+                await _set_feed_availability(db, feed, new_avail)
+            logger.debug(
+                f"[PREFLIGHT] {preflight_ip}:{preflight_port} feed={feed.id} "
+                f"port_ok={port_ok} ({port_reason}) internetdb={internetdb_status} avail={feed.availability_status} ({_pf_ms}ms)"
+            )
+
         if not port_ok:
             reason_label = _format_port_unreachable_reason(port_reason)
+            resolved_avail = (feed.availability_status if feed else None) or (
+                "unknown" if port_reason == "tor_exit_rejected" else "unavailable"
+            )
+            is_exit_block_only = port_reason == "tor_exit_rejected" and resolved_avail != "unavailable"
             logger.info(
                 f"[PREFLIGHT] {preflight_ip}:{preflight_port} unreachable ({port_reason}, {_pf_ms}ms); stopping immediately."
             )
@@ -546,13 +660,20 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                 hls_url="",
                 hls_manifest_url="",
                 status="offline",
-                stream_type="port_unreachable",
+                stream_type="tor_exit_rejected" if is_exit_block_only else "port_unreachable",
                 web_url=f"{scheme}://{preflight_ip}:{preflight_port}/" if is_web else None,
                 tor_routed=tor_service.should_route_via_tor(preflight_ip),
                 tor_circuit_id=None,
-                message=f"Port {preflight_port} unreachable ({reason_label}) — camera offline or IP changed."
+                availability_status=resolved_avail,
+                message=(
+                    f"Port {preflight_port} blocked by Tor exit policy — try rotating Tor circuit (camera may still be online)."
+                    if is_exit_block_only
+                    else f"Port {preflight_port} unreachable ({reason_label}) — camera offline or IP changed."
+                ),
             )
-        logger.info(f"[PREFLIGHT] {preflight_ip}:{preflight_port} reachable ({_pf_ms}ms)")
+        logger.info(f"[PREFLIGHT] {preflight_ip}:{preflight_port} reachable ({_pf_ms}ms, internetdb={internetdb_status})")
+
+    resolved_availability = (feed.availability_status if feed else None) or "unknown"
 
     if feed:
 
@@ -594,6 +715,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                         feed.notes = f"[Auto-Resolved {resolve_res.get('vendor','').upper()}] {resolve_res.get('message','')}"
                         await db.commit()
                         await db.refresh(feed)
+                        resolved_availability = await _mark_feed_available_if_needed(db, feed, resolved_availability)
                         return StreamResponse(
                             stream_path=feed.stream_path,
                             rtsp_source=resolved_url,
@@ -606,9 +728,11 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                             web_url=f"{scheme}://{feed.ip}:{feed.port}/",
                             tor_routed=tor_service.enabled,
                             tor_circuit_id=None,
+                            availability_status=resolved_availability,
                             message=resolve_res.get("message", f"{scheme.upper()} Live Stream active")
                         )
                     elif stype == "web_ui":
+                        resolved_availability = await _mark_feed_available_if_needed(db, feed, resolved_availability)
                         return StreamResponse(
                             stream_path=feed.stream_path,
                             rtsp_source=resolved_url,
@@ -621,6 +745,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                             web_url=f"{scheme}://{feed.ip}:{feed.port}/",
                             tor_routed=tor_service.enabled,
                             tor_circuit_id=None,
+                            availability_status=resolved_availability,
                             message=resolve_res.get("message", "Isolated Camera Web Portal (Code Execution Blocked)")
                         )
 
@@ -633,6 +758,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                 schemes_to_try = [scheme]
                 if scheme == "https" and feed.port == 443:
                     schemes_to_try.append("http")
+                last_http_err = None
                 for s in schemes_to_try:
                     verify_arg = get_legacy_ssl_context() if s == "https" else False
                     try:
@@ -660,6 +786,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                                             feed.rtsp_url = resolved_c
                                             feed.screenshot_url = resolved_c
                                             await db.commit()
+                                            resolved_availability = await _mark_feed_available_if_needed(db, feed, resolved_availability)
                                             return StreamResponse(
                                                 stream_path=feed.stream_path,
                                                 rtsp_source=resolved_c,
@@ -672,8 +799,10 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                                                 web_url=portal_root,
                                                 tor_routed=tor_service.enabled,
                                                 tor_circuit_id=None,
+                                                availability_status=resolved_availability,
                                                 message=f"Extracted {stype_c.upper()} stream from isolated web portal ({proto_note})"
                                             )
+                                resolved_availability = await _mark_feed_available_if_needed(db, feed, resolved_availability)
                                 return StreamResponse(
                                     stream_path=feed.stream_path,
                                     rtsp_source=portal_root,
@@ -686,16 +815,22 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                                     web_url=portal_root,
                                     tor_routed=tor_service.enabled,
                                     tor_circuit_id=None,
+                                    availability_status=resolved_availability,
                                     message=f"Isolated Camera Web Portal on port {feed.port} ({proto_note}) — Code Execution Blocked"
                                 )
                     except HTTPException:
                         raise
                     except Exception as e:
+                        last_http_err = e
                         err_str = str(e).lower()
                         if s == "https" and any(k in err_str for k in ["ssl", "record", "version", "handshake", "connect"]):
                             continue
                         break
 
+                is_exit_blocked = _is_tor_exit_rejected_error(last_http_err)
+                if not is_exit_blocked and not _is_demo_camera_target(feed.ip):
+                    resolved_availability = await _set_feed_availability(db, feed, "unavailable")
+                is_exit_block_only = is_exit_blocked and resolved_availability != "unavailable"
                 return StreamResponse(
                     stream_path=feed.stream_path,
                     rtsp_source=target_stream,
@@ -704,11 +839,16 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                     hls_url="",
                     hls_manifest_url="",
                     status="offline",
-                    stream_type="offline",
+                    stream_type="tor_exit_rejected" if is_exit_block_only else "offline",
                     web_url=f"{scheme}://{feed.ip}:{feed.port}/",
                     tor_routed=tor_service.enabled,
                     tor_circuit_id=None,
-                    message=f"Port {feed.port} unreachable or camera offline"
+                    availability_status=resolved_availability,
+                    message=(
+                        f"Port {feed.port} blocked by Tor exit policy — try rotating Tor circuit (camera may still be online)."
+                        if is_exit_block_only
+                        else f"Port {feed.port} unreachable or camera offline"
+                    ),
                 )
 
             inferred_type = "mjpeg" if any(k in target_stream.lower() for k in ("mjpg", "mjpeg", "nphmotionjpeg", "video.cgi", "faststream", "videostream.cgi")) else "jpeg"
@@ -724,6 +864,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                 web_url=f"{scheme}://{feed.ip}:{feed.port}/",
                 tor_routed=tor_service.enabled,
                 tor_circuit_id=None,
+                availability_status=resolved_availability,
                 message=f"{scheme.upper()} Live Stream / Snapshot endpoint ready"
             )
 
@@ -741,6 +882,10 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
         if rtsp_url and parsed_p and parsed_p != "/":
             is_ok, code, target_url, realm, nonce = await rtsp_resolver.probe_rtsp_path(
                 feed.ip, feed.port, parsed_p, creds=existing_creds, timeout=2.5
+            )
+            logger.debug(
+                f"[RTSP] initial path check {feed.ip}:{feed.port}{parsed_p} "
+                f"(creds={bool(existing_creds)}) -> ok={is_ok} code={code}"
             )
             if is_ok:
                 rtsp_url = target_url
@@ -790,6 +935,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                     feed.screenshot_url = resolve_res["stream_url"]
                     feed.rtsp_url = resolve_res["stream_url"]
                     await db.commit()
+                    resolved_availability = await _mark_feed_available_if_needed(db, feed, resolved_availability)
                     return StreamResponse(
                         stream_path=feed.stream_path,
                         rtsp_source=resolve_res["stream_url"],
@@ -800,11 +946,16 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                         status="http_stream",
                         tor_routed=tor_service.enabled,
                         tor_circuit_id=None,
+                        availability_status=resolved_availability,
                         message=resolve_res.get("message", "HTTP Stream resolved")
                     )
             else:
                 probed_unverified = True
                 if (resolve_res.get("hard_refused") is True or resolve_res.get("reachable") is False) and not _is_demo_camera_target(rtsp_url):
+                    is_exit_blocked = bool(resolve_res.get("tor_exit_rejected"))
+                    if not is_exit_blocked:
+                        resolved_availability = await _set_feed_availability(db, feed, "unavailable")
+                    is_exit_block_only = is_exit_blocked and resolved_availability != "unavailable"
                     return StreamResponse(
                         stream_path=feed.stream_path,
                         rtsp_source=rtsp_url or f"rtsp://{feed.ip}:{feed.port}/",
@@ -813,10 +964,15 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
                         hls_url="",
                         hls_manifest_url="",
                         status="offline",
-                        stream_type="port_unreachable",
+                        stream_type="tor_exit_rejected" if is_exit_block_only else "port_unreachable",
                         tor_routed=tor_service.should_route_via_tor(feed.ip),
                         tor_circuit_id=None,
-                        message=f"Port {feed.port} not responding to RTSP — camera offline or IP changed."
+                        availability_status=resolved_availability,
+                        message=(
+                            f"Port {feed.port} blocked by Tor exit policy — try rotating Tor circuit (camera may still be online)."
+                            if is_exit_block_only
+                            else f"Port {feed.port} not responding to RTSP — camera offline or IP changed."
+                        ),
                     )
 
     if not rtsp_url:
@@ -848,6 +1004,9 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
 
     route_info["tor_routed"] = bool(route_info.get("tor_routed"))
     route_info["tor_circuit_id"] = None
+    if feed and not locals().get("probed_unverified"):
+        resolved_availability = await _mark_feed_available_if_needed(db, feed, resolved_availability)
+    route_info["availability_status"] = resolved_availability
     return StreamResponse(**route_info)
 
 
@@ -856,16 +1015,17 @@ async def proxy_shodan_preview(
     feed_id: Optional[str] = Query(None, max_length=128),
     ip: Optional[str] = Query(None, max_length=64),
     port: Optional[int] = Query(None, ge=1, le=65535),
+    refresh: bool = Query(False),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Proxy & cache Shodan host screenshot previews:
-    https://www.shodan.io/host/{ip}/image?p={port}
-    Always uses the server/VPS direct IP (bypasses Tor since preview lookups
-    only query Shodan and Cloudflare blocks Tor exit nodes with 403).
+    Serve stored preview image bytes from SQLite (`camera_previews`) or fetch from Shodan
+    (`https://www.shodan.io/host/{ip}/image?p={port}` with API fallback) and persist
+    the validated image bytes into the database.
     """
     target_ip = ip
     target_port = port
+    resolved_feed_id: Optional[str] = None
 
     if feed_id:
         safe_feed_id = validate_safe_identifier(feed_id, "feed_id")
@@ -875,30 +1035,83 @@ async def proxy_shodan_preview(
             raise HTTPException(status_code=404, detail="Camera feed not found")
         target_ip = feed.ip
         target_port = feed.port
+        resolved_feed_id = feed.id
 
     if not target_ip:
         raise HTTPException(status_code=400, detail="Missing target feed_id or ip")
 
     effective_port = int(target_port or 554)
     safe_ip = validate_camera_ip(target_ip, effective_port)
+    logger.debug(
+        f"[PREVIEW] Request feed_id={resolved_feed_id} target={safe_ip}:{effective_port} refresh={refresh}"
+    )
 
+    preview_security_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "X-Tor-Routed": "false",
+        "Content-Security-Policy": (
+            "default-src 'none'; img-src 'self' data:; "
+            "script-src 'none'; style-src 'none'; object-src 'none'; sandbox"
+        ),
+    }
+
+    # 1. Serve persisted image bytes from SQLite unless refresh=true
+    if not refresh:
+        stored = await get_stored_preview(db, safe_ip, effective_port)
+        if stored and stored.image_bytes:
+            safe_stored_type = shodan_service._detect_valid_image_type(
+                stored.image_bytes, stored.content_type or "image/jpeg"
+            )
+            if safe_stored_type:
+                logger.debug(
+                    f"[PREVIEW] DB HIT {safe_ip}:{effective_port} feed_id={resolved_feed_id} "
+                    f"source={stored.source or 'shodan'} bytes={len(stored.image_bytes)} type={safe_stored_type}"
+                )
+                return Response(
+                    content=stored.image_bytes,
+                    status_code=200,
+                    media_type=safe_stored_type,
+                    headers={
+                        **preview_security_headers,
+                        "X-Preview-Source": f"database:{stored.source or 'shodan'}",
+                    },
+                )
+            logger.debug(f"[PREVIEW] DB stored bytes failed image validation for {safe_ip}:{effective_port}")
+        else:
+            logger.debug(f"[PREVIEW] DB MISS for {safe_ip}:{effective_port} feed_id={resolved_feed_id} -> falling back to Shodan")
+    else:
+        logger.debug(f"[PREVIEW] Bypassing DB due to refresh=true for {safe_ip}:{effective_port}")
+
+    # 2. Fetch from Shodan and persist image bytes into SQLite
     img_bytes, ctype, status_code = await shodan_service.fetch_shodan_screenshot(
-        safe_ip, effective_port
+        safe_ip, effective_port, force_refresh=refresh
+    )
+    logger.debug(
+        f"[PREVIEW] Shodan fetch result for {safe_ip}:{effective_port}: status={status_code} "
+        f"bytes={len(img_bytes) if img_bytes else 0} ctype={ctype}"
     )
 
     if status_code == 200 and img_bytes:
+        try:
+            await upsert_stored_preview(
+                db,
+                ip=safe_ip,
+                port=effective_port,
+                image_bytes=img_bytes,
+                content_type=ctype,
+                source="shodan",
+                feed_id=resolved_feed_id,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to persist preview bytes for {safe_ip}:{effective_port}: {e}")
+
         return Response(
             content=img_bytes,
             status_code=200,
             media_type=ctype,
             headers={
-                "X-Content-Type-Options": "nosniff",
+                **preview_security_headers,
                 "X-Preview-Source": "shodan",
-                "X-Tor-Routed": "false",
-                "Content-Security-Policy": (
-                    "default-src 'none'; img-src 'self' data:; "
-                    "script-src 'none'; style-src 'none'; object-src 'none'; sandbox"
-                ),
             },
         )
 
@@ -1045,6 +1258,8 @@ async def proxy_camera_stream(
 
     if not r or not client:
         logger.warning(f"Proxy stream error for {target_url}: {last_err}")
+        if feed and not _is_demo_camera_target(feed.ip) and not _is_tor_exit_rejected_error(last_err):
+            await _set_feed_availability(db, feed, "unavailable")
         raise HTTPException(status_code=502, detail=f"Failed to connect to camera endpoint: {str(last_err)}")
 
     try:
@@ -1163,6 +1378,15 @@ async def proxy_camera_stream(
             m in ctype.lower() for m in ("image/jpeg", "image/png", "image/gif", "image/webp", "video/")
         ):
             safe_media_type = "image/jpeg"
+
+        if (
+            feed
+            and r.status_code == 200
+            and first_chunk
+            and (feed.availability_status or "unknown") != "available"
+            and not _is_demo_camera_target(feed.ip)
+        ):
+            await _set_feed_availability(db, feed, "available")
 
         headers = {
             "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -1308,6 +1532,10 @@ async def proxy_web_console(
     }
 
     if resp_status == 0:
+        is_exit_blocked = _is_tor_exit_rejected_error(last_err)
+        avail_val = (feed.availability_status if feed else None)
+        if feed and not _is_demo_camera_target(feed.ip) and not is_exit_blocked:
+            avail_val = await _set_feed_availability(db, feed, "unavailable")
         if format == "json":
             return JSONResponse(
                 status_code=502,
@@ -1315,8 +1543,14 @@ async def proxy_web_console(
                     "isolated": True,
                     "code_execution_blocked": True,
                     "reachable": False,
+                    "tor_exit_rejected": is_exit_blocked,
+                    "availability_status": avail_val,
                     "target_url": effective_url,
-                    "detail": f"Camera web portal unreachable: {str(last_err)}"
+                    "detail": (
+                        f"Port blocked by Tor exit policy — try rotating Tor circuit: {str(last_err)}"
+                        if is_exit_blocked
+                        else f"Camera web portal unreachable: {str(last_err)}"
+                    ),
                 },
                 headers=strict_isolation_headers
             )
@@ -1362,6 +1596,14 @@ async def proxy_web_console(
 
     server_hdr = sanitize_text_field(resp_headers.get("server", "Unknown"), max_len=120)
     auth_hdr = sanitize_text_field(resp_headers.get("www-authenticate", "None"), max_len=120)
+    avail_val = feed.availability_status if feed else None
+    if (
+        feed
+        and 200 <= resp_status < 500
+        and (feed.availability_status or "unknown") != "available"
+        and not _is_demo_camera_target(feed.ip)
+    ):
+        avail_val = await _set_feed_availability(db, feed, "available")
 
     if format == "json":
         return JSONResponse(
@@ -1370,6 +1612,7 @@ async def proxy_web_console(
                 "isolated": True,
                 "code_execution_blocked": True,
                 "reachable": True,
+                "availability_status": avail_val,
                 "tor_routed": tor_service.enabled,
                 "tor_circuit_id": None,
                 "target_url": effective_url,
@@ -1598,6 +1841,7 @@ async def resolve_camera_rtsp(
         disconnect_check=request.is_disconnected
     )
 
+    resolved_avail = feed.availability_status if feed else None
     if feed and resolve_result.get("resolved"):
         new_url = resolve_result["stream_url"]
         feed.rtsp_url = new_url
@@ -1609,6 +1853,17 @@ async def resolve_camera_rtsp(
             feed.auth_status = "default_creds"
         await db.commit()
         await db.refresh(feed)
+        resolved_avail = feed.availability_status
+        if not _is_demo_camera_target(ip) and (feed.availability_status or "unknown") != "available":
+            resolved_avail = await _set_feed_availability(db, feed, "available")
+    elif (
+        feed
+        and (resolve_result.get("hard_refused") is True or resolve_result.get("reachable") is False)
+        and resolve_result.get("protocol") != "aborted"
+        and not resolve_result.get("tor_exit_rejected")
+        and not _is_demo_camera_target(ip)
+    ):
+        resolved_avail = await _set_feed_availability(db, feed, "unavailable")
 
     return ResolveRtspResponse(
         feed_id=payload.feed_id,
@@ -1618,7 +1873,9 @@ async def resolve_camera_rtsp(
         vendor=resolve_result.get("vendor", "generic"),
         tested_count=resolve_result.get("tested_count", 0),
         auth=resolve_result.get("auth"),
-        message=resolve_result.get("message", "Resolution completed.")
+        message=resolve_result.get("message", "Resolution completed."),
+        tor_exit_rejected=bool(resolve_result.get("tor_exit_rejected")),
+        availability_status=resolved_avail,
     )
 
 @app.post("/api/streams/retry-default-creds", response_model=RetryCredentialsResponse)
@@ -1795,6 +2052,27 @@ async def search_shodan(
                 await db.commit()
             imported_count = len(new_feeds)
             logger.info(f"Successfully batch-imported {imported_count} new feeds into database.")
+
+            pending_previews = shodan_service.pop_pending_import_previews(
+                [(nf.ip, int(nf.port)) for nf in new_feeds]
+            )
+            if pending_previews:
+                feed_id_by_ep = {(nf.ip, int(nf.port)): nf.id for nf in new_feeds}
+                for (p_ip, p_port), (p_bytes, p_ctype) in pending_previews.items():
+                    await upsert_stored_preview(
+                        db,
+                        ip=p_ip,
+                        port=p_port,
+                        image_bytes=p_bytes,
+                        content_type=p_ctype,
+                        source="shodan_api",
+                        feed_id=feed_id_by_ep.get((p_ip, p_port)),
+                    )
+                logger.info(f"Stored {len(pending_previews)} preview images in database during Shodan import.")
+        else:
+            shodan_service.pop_pending_import_previews()
+    else:
+        shodan_service.pop_pending_import_previews()
 
     results["imported_to_db"] = imported_count
     return results

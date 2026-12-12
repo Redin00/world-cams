@@ -13,6 +13,8 @@ class AppController {
     this.randomAutoSkipTimer = null;
     this.randomSkipCount = 0;
     this.randomSkippedIds = new Set();
+    this.currentPage = 1;
+    this.pageSize = 60;
     this.autoLoadListPreviews = localStorage.getItem('worldcams_list_previews') === '1';
     this.previewObserver = null;
     this.cardFeedMap = new WeakMap();
@@ -50,6 +52,14 @@ class AppController {
     this.btnReset = document.getElementById('btn-reset-filters');
     this.feedGrid = document.getElementById('feed-grid');
     this.feedCountEl = document.getElementById('feed-list-count');
+    this.feedPaginationBar = document.getElementById('feed-pagination-bar');
+    this.btnPageFirst = document.getElementById('btn-page-first');
+    this.btnPagePrev = document.getElementById('btn-page-prev');
+    this.btnPageNext = document.getElementById('btn-page-next');
+    this.btnPageLast = document.getElementById('btn-page-last');
+    this.paginationStatus = document.getElementById('pagination-status');
+    this.paginationJumpForm = document.getElementById('pagination-jump-form');
+    this.paginationPageInput = document.getElementById('pagination-page-input');
 
     // Sidebar Category Tabs & Controls
     this.tabFeedsAll = document.getElementById('tab-feeds-all');
@@ -64,6 +74,7 @@ class AppController {
     this.feedHoverPreviewState = document.getElementById('feed-hover-preview-state');
     this.feedHoverPreviewTitle = document.getElementById('feed-hover-preview-title');
     this.feedHoverPreviewSub = document.getElementById('feed-hover-preview-sub');
+    this.feedHoverUnavailableBadge = document.getElementById('feed-hover-unavailable-badge');
 
     // Header stats
     this.statTotal = document.getElementById('stat-total');
@@ -356,7 +367,24 @@ class AppController {
         this.selectedCardIds.clear();
       }
       this.updateBatchSelectionUI();
-      this.renderFeedGrid();
+      this.renderFeedGrid(false);
+    });
+
+    // Pagination controls
+    this.btnPageFirst?.addEventListener('click', () => this.goToPage(1));
+    this.btnPagePrev?.addEventListener('click', () => this.goToPage(this.currentPage - 1));
+    this.btnPageNext?.addEventListener('click', () => this.goToPage(this.currentPage + 1));
+    this.btnPageLast?.addEventListener('click', () => this.goToPage(this.getTotalPages()));
+    this.paginationJumpForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const parsed = parseInt(this.paginationPageInput?.value, 10);
+      if (Number.isNaN(parsed)) {
+        if (this.paginationPageInput) {
+          this.paginationPageInput.value = String(this.currentPage);
+        }
+        return;
+      }
+      this.goToPage(parsed);
     });
 
     // Batch Delete Button
@@ -455,6 +483,10 @@ class AppController {
           if (slideBtn) slideBtn.style.left = '';
         }
       }
+    }
+
+    if (mode === 'grid') {
+      setTimeout(() => this.observeVisibleCardsForPreviews(), 60);
     }
 
     if (window.worldMap) {
@@ -599,6 +631,10 @@ class AppController {
     if (window.lucide) {
       lucide.createIcons();
     }
+    if (mode === 'grid') {
+      setTimeout(() => this.observeVisibleCardsForPreviews(), 60);
+    }
+
     if (window.worldMap) {
       setTimeout(() => window.worldMap.invalidateSize(), 60);
     }
@@ -774,7 +810,7 @@ class AppController {
         this.updateAdminUI(true);
         await this.loadTorStatus(false);
         await this.loadFacets();
-        await this.loadFeeds();
+        await this.loadFeeds(false);
         alert('Admin privileges verified and unlocked successfully.');
       } else {
         localStorage.removeItem('worldcams_admin_token');
@@ -782,7 +818,7 @@ class AppController {
         this.updateAdminUI(false);
         await this.loadTorStatus(false);
         await this.loadFacets();
-        await this.loadFeeds();
+        await this.loadFeeds(false);
         alert('Invalid Admin Key. Privileges locked.');
       }
     }
@@ -1060,7 +1096,7 @@ class AppController {
     }
   }
 
-  async loadFeeds() {
+  async loadFeeds(resetPage = true) {
     this.updateFavoritesUIState();
     const params = new URLSearchParams();
     if (this.currentFilters.country) params.append('country', this.currentFilters.country);
@@ -1072,7 +1108,7 @@ class AppController {
     if (this.currentFilters.is_favorite !== null && this.currentFilters.is_favorite !== undefined) {
       params.append('is_favorite', this.currentFilters.is_favorite);
     }
-    params.append('limit', '25000');
+    params.append('limit', '50000');
 
     try {
       const token = this.getAdminToken();
@@ -1081,6 +1117,10 @@ class AppController {
       if (res.ok) {
         const data = await res.json();
         this.feeds = data.items || [];
+        const totalPages = this.getTotalPages();
+        this.currentPage = resetPage
+          ? 1
+          : Math.min(Math.max(1, this.currentPage), totalPages);
         this.feedCountEl.textContent = this.feeds.length.toLocaleString();
 
         // Clean selected card IDs that no longer exist
@@ -1157,9 +1197,7 @@ class AppController {
       this.observeVisibleCardsForPreviews();
     } else {
       window.shodanPreview?.cancelBackgroundJobs?.();
-      if (this.previewObserver) {
-        this.previewObserver.disconnect();
-      }
+      this.observeVisibleCardsForPreviews();
     }
   }
 
@@ -1167,7 +1205,7 @@ class AppController {
     if (this.previewObserver) {
       this.previewObserver.disconnect();
     }
-    if (!this.autoLoadListPreviews || typeof IntersectionObserver === 'undefined') {
+    if (typeof IntersectionObserver === 'undefined') {
       return;
     }
     this.previewObserver = new IntersectionObserver((entries) => {
@@ -1176,7 +1214,7 @@ class AppController {
         const card = entry.target;
         this.previewObserver?.unobserve(card);
         const feed = this.cardFeedMap.get(card);
-        if (feed && this.autoLoadListPreviews) {
+        if (feed && (feed.has_preview || this.autoLoadListPreviews)) {
           this.loadCardThumbnailPreview(card, feed, false);
         }
       });
@@ -1200,7 +1238,9 @@ class AppController {
         }
         return;
       }
-      this.previewObserver.observe(card);
+      if (feed.has_preview || this.autoLoadListPreviews) {
+        this.previewObserver.observe(card);
+      }
     });
   }
 
@@ -1248,8 +1288,43 @@ class AppController {
     this.feedHoverPreview.style.top = `${Math.round(top)}px`;
   }
 
+  updateFeedAvailability(feedId, availabilityStatus) {
+    if (!feedId || !availabilityStatus) return;
+    const isUnavailable = availabilityStatus === 'unavailable';
+
+    const matchFeed = this.feeds.find((f) => f.id === feedId);
+    if (matchFeed) {
+      matchFeed.availability_status = availabilityStatus;
+    }
+    if (this.selectedFeed && this.selectedFeed.id === feedId) {
+      this.selectedFeed.availability_status = availabilityStatus;
+    }
+
+    if (this.feedGrid) {
+      const card = this.feedGrid.querySelector(`.feed-card[data-feed-id="${CSS.escape(feedId)}"]`);
+      if (card) {
+        card.classList.toggle('is-unavailable', isUnavailable);
+        card.querySelector('.feed-card-thumb')?.classList.toggle('is-unavailable', isUnavailable);
+      }
+    }
+
+    if (this.hoveredCardFeedId === feedId && this.feedHoverPreview) {
+      this.feedHoverPreview.querySelector('.hover-preview-media')?.classList.toggle('is-unavailable', isUnavailable);
+      if (this.feedHoverUnavailableBadge) {
+        this.feedHoverUnavailableBadge.style.display = isUnavailable ? 'inline-flex' : 'none';
+      }
+    }
+
+    window.worldMap?.syncFeedAvailability?.(feedId, availabilityStatus);
+  }
+
   _renderHoverPreviewContent(feed, state) {
     if (!this.feedHoverPreview) return;
+    const isUnavailable = feed?.availability_status === 'unavailable';
+    this.feedHoverPreview.querySelector('.hover-preview-media')?.classList.toggle('is-unavailable', isUnavailable);
+    if (this.feedHoverUnavailableBadge) {
+      this.feedHoverUnavailableBadge.style.display = isUnavailable ? 'inline-flex' : 'none';
+    }
     if (this.feedHoverPreviewTitle) {
       this.feedHoverPreviewTitle.textContent = feed.product || 'IP Camera';
     }
@@ -1294,6 +1369,11 @@ class AppController {
     this.hoveredCardFeedId = feed.id;
 
     const cached = window.shodanPreview?.getCached(feed);
+    if (this.currentViewMode === 'grid' && cached && cached.status === 'ok' && cached.url) {
+      this.applyCardPreview(card, cached.url);
+      this.hideCardHoverPreview(feed.id);
+      return;
+    }
     const delayMs = cached ? 50 : 160;
 
     this.cardHoverTimer = setTimeout(async () => {
@@ -1309,10 +1389,14 @@ class AppController {
       if (!cached && window.shodanPreview) {
         const res = await window.shodanPreview.loadPreview(feed, { priority: true });
         if (this.hoveredCardFeedId !== feed.id || !card.isConnected) return;
-        this._renderHoverPreviewContent(feed, res);
         if (res.status === 'ok' && res.url) {
           this.applyCardPreview(card, res.url);
+          if (this.currentViewMode === 'grid') {
+            this.hideCardHoverPreview(feed.id);
+            return;
+          }
         }
+        this._renderHoverPreviewContent(feed, res);
       }
     }, delayMs);
   }
@@ -1329,21 +1413,53 @@ class AppController {
     }
   }
 
-  renderFeedGrid(resetCount = true) {
+  getTotalPages() {
+    if (!this.feeds || this.feeds.length === 0) return 1;
+    return Math.max(1, Math.ceil(this.feeds.length / this.pageSize));
+  }
+
+  goToPage(page) {
+    const totalPages = this.getTotalPages();
+    const targetPage = Math.min(Math.max(1, Number(page) || 1), totalPages);
+    if (this.paginationPageInput) {
+      this.paginationPageInput.value = String(targetPage);
+    }
+    if (targetPage === this.currentPage) return;
+    this.currentPage = targetPage;
+    this.renderFeedGrid(true);
+  }
+
+  updatePaginationUI() {
+    if (!this.feedPaginationBar) return;
+    const totalFeeds = this.feeds ? this.feeds.length : 0;
+    if (totalFeeds === 0) {
+      this.feedPaginationBar.style.display = 'none';
+      return;
+    }
+
+    const totalPages = this.getTotalPages();
+    this.currentPage = Math.min(Math.max(1, this.currentPage), totalPages);
+
+    this.feedPaginationBar.style.display = 'flex';
+    if (this.paginationStatus) {
+      this.paginationStatus.textContent = `Page ${this.currentPage.toLocaleString()} / ${totalPages.toLocaleString()}`;
+    }
+    if (this.paginationPageInput) {
+      this.paginationPageInput.max = String(totalPages);
+      this.paginationPageInput.value = String(this.currentPage);
+    }
+    if (this.btnPageFirst) this.btnPageFirst.disabled = this.currentPage <= 1;
+    if (this.btnPagePrev) this.btnPagePrev.disabled = this.currentPage <= 1;
+    if (this.btnPageNext) this.btnPageNext.disabled = this.currentPage >= totalPages;
+    if (this.btnPageLast) this.btnPageLast.disabled = this.currentPage >= totalPages;
+  }
+
+  renderFeedGrid(scrollToTop = true) {
     if (!this.feedGrid) return;
 
-    if (resetCount) {
-      this.visibleCardCount = 100;
-      this.hideCardHoverPreview();
-      this.setupPreviewObserver();
-      this.feedGrid.innerHTML = '';
-    } else {
-      const oldBtn = document.getElementById('grid-load-more-container');
-      if (oldBtn) oldBtn.remove();
-      if (!this.previewObserver && this.autoLoadListPreviews) {
-        this.setupPreviewObserver();
-      }
-    }
+    this.hideCardHoverPreview();
+    this.setupPreviewObserver();
+    this.feedGrid.innerHTML = '';
 
     if (this.feeds.length === 0) {
       this.feedGrid.innerHTML = `
@@ -1352,12 +1468,15 @@ class AppController {
           <p>No camera feeds matched your filters.</p>
         </div>
       `;
+      this.updatePaginationUI();
       lucide.createIcons();
       return;
     }
 
-    const startIndex = resetCount ? 0 : (this.visibleCardCount - 100);
-    const endIndex = Math.min(this.visibleCardCount, this.feeds.length);
+    const totalPages = this.getTotalPages();
+    this.currentPage = Math.min(Math.max(1, this.currentPage), totalPages);
+    const startIndex = (this.currentPage - 1) * this.pageSize;
+    const endIndex = Math.min(startIndex + this.pageSize, this.feeds.length);
     const slice = this.feeds.slice(startIndex, endIndex);
 
     const fragment = document.createDocumentFragment();
@@ -1368,7 +1487,8 @@ class AppController {
       const card = document.createElement('div');
       const isSelected = this.selectedFeed && this.selectedFeed.id === feed.id;
       const isBatchSelected = this.selectedCardIds.has(feed.id);
-      card.className = `feed-card ${isSelected ? 'active' : ''} ${isBatchSelected ? 'selected' : ''}`;
+      const isUnavailable = feed.availability_status === 'unavailable';
+      card.className = `feed-card ${isSelected ? 'active' : ''} ${isBatchSelected ? 'selected' : ''} ${isUnavailable ? 'is-unavailable' : ''}`;
       card.dataset.feedId = feed.id;
       
       // Only allow trusted static placeholders or cached Shodan preview blob URLs in grid thumbnails
@@ -1406,9 +1526,10 @@ class AppController {
           <i data-lucide="trash-2" style="width:11px;height:11px;"></i>
         </button>
 
-        <div class="feed-card-thumb ${hasCachedShodan ? 'has-shodan-preview' : ''}">
+        <div class="feed-card-thumb ${hasCachedShodan ? 'has-shodan-preview' : ''} ${isUnavailable ? 'is-unavailable' : ''}">
           <img src="${thumb}" alt="${safeProduct}" loading="lazy">
           <span class="thumb-shodan-badge">SHODAN</span>
+          <span class="thumb-unavailable-badge">CAM UNAVAILABLE</span>
         </div>
         <div class="feed-card-info">
           <div class="feed-card-header">
@@ -1466,7 +1587,7 @@ class AppController {
       });
 
       this.cardFeedMap.set(card, feed);
-      if (this.autoLoadListPreviews && this.previewObserver && !cachedPreview) {
+      if (this.previewObserver && !cachedPreview && (feed.has_preview || this.autoLoadListPreviews)) {
         this.previewObserver.observe(card);
       }
 
@@ -1474,25 +1595,9 @@ class AppController {
     });
 
     this.feedGrid.appendChild(fragment);
-
-    // If there are more feeds to display, show "Load More" indicator
-    if (this.visibleCardCount < this.feeds.length) {
-      const remaining = this.feeds.length - this.visibleCardCount;
-      const nextBatch = Math.min(remaining, 100);
-      const loadMoreContainer = document.createElement('div');
-      loadMoreContainer.id = 'grid-load-more-container';
-      loadMoreContainer.style.padding = '0.8rem';
-      loadMoreContainer.style.textAlign = 'center';
-      loadMoreContainer.innerHTML = `
-        <button class="btn btn-secondary btn-sm" id="btn-load-more-cards" style="width:100%;font-size:0.8rem;padding:0.6rem;">
-          Load Next ${nextBatch.toLocaleString()} Feeds (${remaining.toLocaleString()} more)
-        </button>
-      `;
-      loadMoreContainer.querySelector('#btn-load-more-cards')?.addEventListener('click', () => {
-        this.visibleCardCount += 100;
-        this.renderFeedGrid(false);
-      });
-      this.feedGrid.appendChild(loadMoreContainer);
+    this.updatePaginationUI();
+    if (scrollToTop) {
+      this.feedGrid.scrollTop = 0;
     }
 
     lucide.createIcons();
@@ -1557,9 +1662,20 @@ class AppController {
       }
     }
 
-    // Update active state in grid cards
-    document.querySelectorAll('.feed-card').forEach(c => c.classList.remove('active'));
-    this.renderFeedGrid();
+    // Sync pagination and active card highlight without wiping DOM on the same page
+    const feedIdx = this.feeds.findIndex(f => String(f.id) === String(feed.id));
+    const targetPage = feedIdx >= 0 ? (Math.floor(feedIdx / this.pageSize) + 1) : this.currentPage;
+    if (targetPage !== this.currentPage) {
+      this.currentPage = targetPage;
+      this.renderFeedGrid(false);
+    }
+    let activeCard = null;
+    this.feedGrid?.querySelectorAll('.feed-card').forEach(c => {
+      const isMatch = String(c.dataset.feedId) === String(feed.id);
+      c.classList.toggle('active', isMatch);
+      if (isMatch) activeCard = c;
+    });
+    activeCard?.scrollIntoView({ block: 'nearest' });
 
     // Stream playback
     if (window.streamPlayer) {
@@ -1676,7 +1792,7 @@ class AppController {
 
           // If currently filtering by favorites and user un-favorited this cam, refresh list
           if (this.currentFilters.is_favorite === true && !newStatus) {
-            await this.loadFeeds();
+            await this.loadFeeds(false);
           } else {
             // Re-render feed grid cards to update bookmark button icon and state
             this.renderFeedGrid(false);
@@ -1750,7 +1866,7 @@ class AppController {
 
         this.selectedCardIds.delete(feedId);
         await this.loadFacets();
-        await this.loadFeeds();
+        await this.loadFeeds(false);
       } catch (e) {
         alert('Communication error: ' + e.message);
       }
@@ -1796,7 +1912,7 @@ class AppController {
           this.selectedCardIds.clear();
           this.updateBatchSelectionUI();
           await this.loadFacets();
-          await this.loadFeeds();
+          await this.loadFeeds(false);
         } else {
           alert('Batch deletion error: ' + (data.detail || res.statusText));
         }

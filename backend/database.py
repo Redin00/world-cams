@@ -2,11 +2,13 @@ import json
 import logging
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import AsyncGenerator, List, Optional, Dict, Any
+from typing import AsyncGenerator, List, Optional, Dict, Any, Set, Tuple
 
 from sqlalchemy import (
-    Column, String, Integer, Float, Text, Boolean, DateTime, select, func, or_, and_
+    Column, String, Integer, Float, Text, Boolean, DateTime, LargeBinary,
+    select, func, or_, and_, delete, tuple_, text
 )
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import declarative_base
 
@@ -42,6 +44,8 @@ class CameraFeedModel(Base):
     screenshot_url = Column(Text, nullable=True)
     notes = Column(Text, nullable=True)
     is_favorite = Column(Boolean, default=False, index=True)
+    availability_status = Column(String(32), default="unknown", index=True)  # unknown, available, unavailable
+    availability_checked_at = Column(String(64), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -75,9 +79,97 @@ class CameraFeedModel(Base):
             "screenshot_url": self.screenshot_url,
             "notes": sanitize_text_field(self.notes, 2000) if self.notes else None,
             "is_favorite": self.is_favorite,
+            "availability_status": self.availability_status or "unknown",
+            "availability_checked_at": self.availability_checked_at,
             "hls_url": f"{settings.effective_hls_url}/{self.stream_path}",
             "webrtc_url": f"{settings.effective_whep_url}/{self.stream_path}"
         }
+
+
+class CameraPreviewModel(Base):
+    __tablename__ = "camera_previews"
+
+    ip = Column(String(45), primary_key=True, index=True)
+    port = Column(Integer, primary_key=True, index=True)
+    feed_id = Column(String(64), index=True, nullable=True)
+    image_bytes = Column(LargeBinary, nullable=False)
+    content_type = Column(String(64), default="image/jpeg", nullable=False)
+    source = Column(String(32), default="shodan", nullable=False)
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+async def get_stored_preview(
+    db: AsyncSession, ip: str, port: int
+) -> Optional[CameraPreviewModel]:
+    """Fetch stored preview image bytes for an (ip, port) endpoint."""
+    res = await db.execute(
+        select(CameraPreviewModel).where(
+            CameraPreviewModel.ip == str(ip),
+            CameraPreviewModel.port == int(port),
+        )
+    )
+    return res.scalar_one_or_none()
+
+
+async def upsert_stored_preview(
+    db: AsyncSession,
+    ip: str,
+    port: int,
+    image_bytes: bytes,
+    content_type: str = "image/jpeg",
+    source: str = "shodan",
+    feed_id: Optional[str] = None,
+) -> None:
+    """Insert or update preview image bytes in SQLite."""
+    if not image_bytes:
+        return
+    now = datetime.now(timezone.utc)
+    stmt = sqlite_insert(CameraPreviewModel).values(
+        ip=str(ip),
+        port=int(port),
+        feed_id=feed_id,
+        image_bytes=image_bytes,
+        content_type=content_type or "image/jpeg",
+        source=source or "shodan",
+        updated_at=now,
+    )
+    update_cols: Dict[str, Any] = {
+        "image_bytes": stmt.excluded.image_bytes,
+        "content_type": stmt.excluded.content_type,
+        "source": stmt.excluded.source,
+        "updated_at": stmt.excluded.updated_at,
+    }
+    if feed_id:
+        update_cols["feed_id"] = stmt.excluded.feed_id
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["ip", "port"],
+        set_=update_cols,
+    )
+    await db.execute(stmt)
+    await db.commit()
+
+
+async def get_stored_preview_endpoints(db: AsyncSession) -> Set[Tuple[str, int]]:
+    """Return the set of (ip, port) pairs that already have stored preview bytes."""
+    res = await db.execute(select(CameraPreviewModel.ip, CameraPreviewModel.port))
+    return {(row[0], int(row[1])) for row in res.all() if row[0] and row[1] is not None}
+
+
+async def delete_stored_previews_for_endpoints(
+    db: AsyncSession, endpoints: List[Tuple[str, int]]
+) -> None:
+    """Delete stored previews matching the given (ip, port) endpoints."""
+    clean = [(str(ip), int(port)) for ip, port in endpoints if ip and port is not None]
+    if not clean:
+        return
+    for i in range(0, len(clean), 500):
+        chunk = clean[i:i + 500]
+        await db.execute(
+            delete(CameraPreviewModel).where(
+                tuple_(CameraPreviewModel.ip, CameraPreviewModel.port).in_(chunk)
+            )
+        )
+    await db.commit()
 
 engine = create_async_engine(settings.DATABASE_URL, echo=False)
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
@@ -90,6 +182,19 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 async def init_db():
-    """Create database schema."""
+    """Create database schema and apply additive column migrations safely."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        res = await conn.execute(text("PRAGMA table_info(camera_feeds)"))
+        existing_cols = {row[1] for row in res.fetchall()}
+        if "availability_status" not in existing_cols:
+            await conn.execute(
+                text("ALTER TABLE camera_feeds ADD COLUMN availability_status VARCHAR(32) DEFAULT 'unknown'")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_camera_feeds_availability_status ON camera_feeds (availability_status)")
+            )
+        if "availability_checked_at" not in existing_cols:
+            await conn.execute(
+                text("ALTER TABLE camera_feeds ADD COLUMN availability_checked_at VARCHAR(64)")
+            )

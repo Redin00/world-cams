@@ -83,14 +83,16 @@ class WorldMap {
 
   createPopupContent(feed) {
     const esc = window.escapeHtml || (s => String(s ?? ''));
+    const isUnavailable = feed.availability_status === 'unavailable';
     return `
-      <div class="map-popup-card">
+      <div class="map-popup-card" data-feed-id="${esc(feed.id)}">
         <div class="map-popup-header">
           <span class="map-popup-title">${esc(feed.product || 'IP Camera')}</span>
         </div>
         <div class="map-popup-ip">${esc(feed.ip)}:${esc(feed.port)}</div>
-        <div class="map-popup-preview" data-preview-box>
+        <div class="map-popup-preview ${isUnavailable ? 'is-unavailable' : ''}" data-preview-box>
           <span class="map-popup-preview-msg">Loading Shodan preview...</span>
+          ${isUnavailable ? '<span class="map-unavailable-badge">CAM UNAVAILABLE</span>' : ''}
         </div>
         <div class="map-popup-details">
           <div>📍 ${esc(feed.city || 'Unknown')}, ${esc(feed.country_name || 'Unknown')} (${esc(feed.country_code || 'XX')})</div>
@@ -109,6 +111,7 @@ class WorldMap {
     const product = esc(feed.product || 'IP Camera');
     const ipPort = `${esc(feed.ip)}:${esc(feed.port)}`;
     const loc = `${esc(feed.city || 'Unknown')}, ${esc(feed.country_code || 'XX')}`;
+    const isUnavailable = feed.availability_status === 'unavailable';
     let mediaHtml = '';
     if (previewState.status === 'ok' && previewState.url) {
       mediaHtml = `
@@ -131,10 +134,11 @@ class WorldMap {
     } else {
       mediaHtml = `<div class="map-preview-empty"><span>No Shodan screenshot cached</span></div>`;
     }
+    const unavailableBadge = isUnavailable ? '<span class="map-unavailable-badge">CAM UNAVAILABLE</span>' : '';
 
     return `
       <div class="map-hover-preview-card">
-        <div class="map-preview-media">${mediaHtml}</div>
+        <div class="map-preview-media ${isUnavailable ? 'is-unavailable' : ''}">${mediaHtml}${unavailableBadge}</div>
         <div class="map-preview-meta">
           <div class="map-preview-title">${product}</div>
           <div class="map-preview-sub">${ipPort} &bull; ${loc}</div>
@@ -241,6 +245,8 @@ class WorldMap {
           if (previewBox && window.shodanPreview) {
             const res = await window.shodanPreview.loadPreview(feed, { priority: true });
             if (!popupEl.isConnected) return;
+            const isUnavailable = feed.availability_status === 'unavailable';
+            previewBox.classList.toggle('is-unavailable', isUnavailable);
             if (res.status === 'ok' && res.url) {
               const img = document.createElement('img');
               img.className = 'map-popup-preview-img';
@@ -260,6 +266,12 @@ class WorldMap {
                   : (res.status === 'rate_limited' ? 'Shodan rate limit (retry shortly)' : 'No Shodan screenshot cached'));
               previewBox.innerHTML = `<span class="map-popup-preview-msg">${emptyMsg}</span>`;
               previewBox.classList.add('is-empty');
+            }
+            if (isUnavailable) {
+              const unavailBadge = document.createElement('span');
+              unavailBadge.className = 'map-unavailable-badge';
+              unavailBadge.textContent = 'CAM UNAVAILABLE';
+              previewBox.appendChild(unavailBadge);
             }
           }
         });
@@ -286,6 +298,43 @@ class WorldMap {
 
     if (bounds.length > 0 && this.map) {
       this.currentBounds = bounds;
+    }
+  }
+
+  syncFeedAvailability(feedId, availabilityStatus) {
+    if (!feedId || !availabilityStatus) return;
+    const isUnavailable = availabilityStatus === 'unavailable';
+    const card = document.querySelector(`.map-popup-card[data-feed-id="${CSS.escape(feedId)}"]`);
+    if (card) {
+      const previewBox = card.querySelector('[data-preview-box]');
+      if (previewBox) {
+        previewBox.classList.toggle('is-unavailable', isUnavailable);
+        let badge = previewBox.querySelector('.map-unavailable-badge');
+        if (isUnavailable && !badge) {
+          badge = document.createElement('span');
+          badge.className = 'map-unavailable-badge';
+          badge.textContent = 'CAM UNAVAILABLE';
+          previewBox.appendChild(badge);
+        } else if (!isUnavailable && badge) {
+          badge.remove();
+        }
+      }
+    }
+    if (this.hoveredFeedId === feedId && this.hoverTooltip) {
+      const tipEl = this.hoverTooltip.getElement?.();
+      const mediaEl = tipEl?.querySelector('.map-preview-media');
+      if (mediaEl) {
+        mediaEl.classList.toggle('is-unavailable', isUnavailable);
+        let tipBadge = mediaEl.querySelector('.map-unavailable-badge');
+        if (isUnavailable && !tipBadge) {
+          tipBadge = document.createElement('span');
+          tipBadge.className = 'map-unavailable-badge';
+          tipBadge.textContent = 'CAM UNAVAILABLE';
+          mediaEl.appendChild(tipBadge);
+        } else if (!isUnavailable && tipBadge) {
+          tipBadge.remove();
+        }
+      }
     }
   }
 

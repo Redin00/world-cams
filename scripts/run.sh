@@ -54,8 +54,18 @@ if [ -n "$ENV_PUB_HOST" ]; then
 fi
 
 # Launch MediaMTX
-echo "[*] Launching MediaMTX streaming gateway on :8554 (RTSP), :8888 (HLS), :8889 (WebRTC)..."
-./bin/mediamtx mediamtx.yml > /dev/null 2>&1 &
+ENV_STREAM_DEBUG=$(grep -E '^\s*STREAM_DEBUG=' .env 2>/dev/null | tail -n 1 | cut -d '=' -f2 | tr -d ' "\r' | tr '[:upper:]' '[:lower:]' || true)
+UVICORN_LOG_LEVEL="info"
+if [ "$ENV_STREAM_DEBUG" = "true" ] || [ "$ENV_STREAM_DEBUG" = "1" ]; then
+    export MTX_LOGLEVEL="debug"
+    UVICORN_LOG_LEVEL="debug"
+    echo "[*] Debug logging ENABLED (STREAM_DEBUG=true, MediaMTX=debug, Uvicorn=debug)"
+    echo "[*] Launching MediaMTX streaming gateway on :8554 (RTSP), :8888 (HLS), :8889 (WebRTC)..."
+    ./bin/mediamtx mediamtx.yml &
+else
+    echo "[*] Launching MediaMTX streaming gateway on :8554 (RTSP), :8888 (HLS), :8889 (WebRTC)..."
+    ./bin/mediamtx mediamtx.yml > /dev/null 2>&1 &
+fi
 MTX_PID=$!
 sleep 1
 
@@ -78,8 +88,8 @@ if [ "$DISPLAY_HOST" = "0.0.0.0" ]; then
     DISPLAY_HOST="localhost"
 fi
 
-echo "[*] Launching FastAPI backend on http://${DISPLAY_HOST}:${APP_PORT} (listening on ${BIND_HOST})..."
-python3 -m uvicorn backend.main:app --host "$BIND_HOST" --port "$APP_PORT" --reload &
+echo "[*] Launching FastAPI backend on http://${DISPLAY_HOST}:${APP_PORT} (listening on ${BIND_HOST}, log_level=${UVICORN_LOG_LEVEL})..."
+python3 -m uvicorn backend.main:app --host "$BIND_HOST" --port "$APP_PORT" --log-level "$UVICORN_LOG_LEVEL" --reload &
 UVICORN_PID=$!
 
 echo ""

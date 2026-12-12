@@ -172,11 +172,32 @@ async def test_full_pipeline():
         assert "stream_url" in resolve_data
         assert "tested_count" in resolve_data
 
-        # 10. HTTP Stream Proxy Test
+        # 10. HTTP Stream Proxy Test (local deterministic JPEG endpoint avoids hanging on infinite live MJPEG feeds)
         print("[*] Testing /api/proxy/stream...")
-        res = await client.get(f"/api/proxy/stream?feed_id={sample_feed['id']}")
-        assert res.status_code in (200, 302, 301), f"Proxy failed: status={res.status_code}"
-        print(f"    -> Proxy stream active: status={res.status_code}, content-type={res.headers.get('content-type')}")
+        async def _handle_snap(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                await asyncio.wait_for(reader.read(1024), timeout=2.0)
+                jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nConnection: close\r\n"
+                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode()
+                    + jpg
+                )
+                await writer.drain()
+            finally:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+        snap_srv = await asyncio.start_server(_handle_snap, "127.0.0.1", 0)
+        snap_port = snap_srv.sockets[0].getsockname()[1]
+        try:
+            res = await client.get(f"/api/proxy/stream?url=http://127.0.0.1:{snap_port}/snap.jpg")
+            assert res.status_code in (200, 302, 301), f"Proxy failed: status={res.status_code}"
+            print(f"    -> Proxy stream active: status={res.status_code}, content-type={res.headers.get('content-type')}")
+        finally:
+            snap_srv.close()
+            await snap_srv.wait_closed()
 
         # 11. Vendor Default Credential Profiles & Retry Verification Test
         print("[*] Testing Vendor Default Credentials from VENDOR_RTSP_PROFILES & /api/streams/retry-default-creds...")
@@ -1034,9 +1055,10 @@ async def test_full_pipeline():
             except Exception:
                 pass
 
-        # 18. Shodan Screenshot Preview Proxy (/api/proxy/preview)
-        print("[*] Testing Shodan Screenshot Preview Proxy (/api/proxy/preview)...")
+        # 18. Shodan Screenshot Preview Proxy & SQLite Image-Bytes Persistence (/api/proxy/preview)
+        print("[*] Testing Shodan Screenshot Preview Proxy & SQLite Image-Bytes Storage (/api/proxy/preview)...")
         from backend.services.shodan_service import shodan_service
+        from backend.database import delete_stored_previews_for_endpoints, get_stored_preview
 
         shodan_preview_hits = 0
 
@@ -1114,8 +1136,10 @@ async def test_full_pipeline():
         shodan_service.web_base_url = f"http://127.0.0.1:{mock_shodan_port}"
         shodan_service.base_url = f"http://127.0.0.1:{mock_shodan_port}"
         shodan_service.clear_preview_cache()
+        async with AsyncSessionLocal() as db_sess:
+            await delete_stored_previews_for_endpoints(db_sess, [("93.66.40.62", 8050), ("93.66.40.62", 443)])
         try:
-            # 18a. Valid JPEG screenshot via ip & port
+            # 18a. Valid JPEG screenshot via ip & port (fetched once from Shodan and persisted to SQLite)
             prev_ok = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8050})
             assert prev_ok.status_code == 200, f"Expected 200 for Shodan preview, got {prev_ok.status_code}: {prev_ok.text}"
             assert prev_ok.headers.get("content-type", "").startswith("image/jpeg")
@@ -1123,15 +1147,29 @@ async def test_full_pipeline():
             assert prev_ok.content == JPEG_SOI_EOI
             assert shodan_preview_hits == 1
 
-            # 18b. Second request hits in-memory cache without hitting Shodan upstream again
-            prev_cached = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8050})
-            assert prev_cached.status_code == 200 and prev_cached.content == JPEG_SOI_EOI
-            assert shodan_preview_hits == 1, f"Expected cached preview hit, got {shodan_preview_hits} upstream hits"
+            async with AsyncSessionLocal() as db_sess:
+                stored_row = await get_stored_preview(db_sess, "93.66.40.62", 8050)
+                assert stored_row is not None and stored_row.image_bytes == JPEG_SOI_EOI, "Expected image bytes persisted in SQLite!"
 
-            # 18c. Feed ID lookup works (if sample_feed matches 93.66.40.62:8050 or dedicated test feed)
+            # 18b. Even after clearing RAM cache, second request serves persisted image bytes from SQLite with 0 upstream hits
+            shodan_service.clear_preview_cache()
+            prev_db = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8050})
+            assert prev_db.status_code == 200 and prev_db.content == JPEG_SOI_EOI
+            assert prev_db.headers.get("x-preview-source", "").startswith("database:"), (
+                f"Expected database preview source, got {prev_db.headers.get('x-preview-source')}"
+            )
+            assert shodan_preview_hits == 1, f"Expected SQLite DB hit without upstream fetch, got {shodan_preview_hits} upstream hits"
+
+            # 18c. Feed ID lookup & has_preview metadata flag + ?refresh=true force re-fetch
             if sample_feed["ip"] == "93.66.40.62" and int(sample_feed["port"]) == 8050:
                 prev_fid = await client.get("/api/proxy/preview", params={"feed_id": sample_feed["id"]})
                 assert prev_fid.status_code == 200 and prev_fid.content == JPEG_SOI_EOI
+                feed_meta = (await client.get(f"/api/feeds/{sample_feed['id']}")).json()
+                assert feed_meta.get("has_preview") is True, f"Expected has_preview=True on feed metadata, got {feed_meta}"
+
+            prev_refresh = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 8050, "refresh": "true"})
+            assert prev_refresh.status_code == 200 and prev_refresh.headers.get("x-preview-source") == "shodan"
+            assert shodan_preview_hits == 2, f"Expected refresh=true to fetch upstream, got {shodan_preview_hits} hits"
 
             # 18d. /login redirect, disguised HTML payload, and 404 return clean 404
             prev_login = await client.get("/api/proxy/preview", params={"ip": "93.66.40.62", "port": 554})
@@ -1160,12 +1198,311 @@ async def test_full_pipeline():
             print("    -> Shodan preview proxy, TTL cache, HTML/login rejection, 403/API fallback, and SSRF protection verified")
         finally:
             await shodan_service.aclose()
+            async with AsyncSessionLocal() as db_sess:
+                await delete_stored_previews_for_endpoints(db_sess, [("93.66.40.62", 8050), ("93.66.40.62", 443)])
             shodan_service.web_base_url = orig_web_base
             shodan_service.base_url = orig_api_base
             shodan_service.api_key = orig_api_key
             shodan_service.clear_preview_cache()
             mock_shodan_srv.close()
             await mock_shodan_srv.wait_closed()
+
+        # 19. Shodan InternetDB On-Click Availability Check (/api/streams/play -> availability_status)
+        print("[*] Testing Shodan InternetDB On-Click Availability Check...")
+
+        idb_mode = {"ports": []}
+        idb_hits = 0
+
+        async def handle_mock_idb(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            nonlocal idb_hits
+            try:
+                await asyncio.wait_for(reader.read(2048), timeout=2.0)
+                idb_hits += 1
+                if idb_mode["ports"] is None:
+                    writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                elif idb_mode["ports"] == "error":
+                    writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                else:
+                    import json as _json
+                    body = _json.dumps({"ip": "127.0.0.1", "ports": idb_mode["ports"]}).encode("utf-8")
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                        + body
+                    )
+                await writer.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+        async def handle_idb_cam(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                data = await asyncio.wait_for(reader.read(2048), timeout=2.0)
+                req_text = data.decode("utf-8", errors="ignore")
+                first_line = req_text.splitlines()[0] if req_text else ""
+                if "RTSP/1.0" in first_line:
+                    writer.write(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n")
+                else:
+                    hdr = (
+                        b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nConnection: close\r\n"
+                        + f"Content-Length: {len(JPEG_SOI_EOI)}\r\n\r\n".encode()
+                    )
+                    writer.write(hdr + JPEG_SOI_EOI)
+                await writer.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+        idb_srv = await asyncio.start_server(handle_mock_idb, "127.0.0.1", 0)
+        idb_port = idb_srv.sockets[0].getsockname()[1]
+        idb_cam_srv = await asyncio.start_server(handle_idb_cam, "127.0.0.1", 0)
+        idb_cam_port = idb_cam_srv.sockets[0].getsockname()[1]
+        idb_feed_id = f"test_idb_cam_{idb_cam_port}"
+
+        orig_idb_base = shodan_service.internetdb_base_url
+        shodan_service.internetdb_base_url = f"http://127.0.0.1:{idb_port}"
+        shodan_service.clear_internetdb_cache()
+        try:
+            async with AsyncSessionLocal() as db_sess:
+                db_sess.add(CameraFeedModel(
+                    id=idb_feed_id,
+                    ip="127.0.0.1",
+                    port=idb_cam_port,
+                    product="InternetDB Test Cam",
+                    rtsp_url=f"http://127.0.0.1:{idb_cam_port}/snap.jpg",
+                    stream_path=idb_feed_id,
+                    country_code="IT",
+                    country_name="Italy",
+                ))
+                await db_sess.commit()
+
+            # 19a. Real TCP port_ok=True overrides negative InternetDB list -> NOT blocked as unavailable
+            idb_mode["ports"] = [80, 443]
+            play_neg = await client.post("/api/streams/play", json={"feed_id": idb_feed_id}, headers=tor_post_headers)
+            assert play_neg.status_code == 200
+            assert play_neg.json().get("status") == "http_stream", play_neg.json()
+            assert play_neg.json().get("availability_status") == "unknown", play_neg.json()
+            feed_after_neg = (await client.get(f"/api/feeds/{idb_feed_id}")).json()
+            assert feed_after_neg["availability_status"] == "unknown"
+            assert idb_hits == 1
+
+            # 19b. InternetDB returns camera's port open -> marked available in DB
+            shodan_service.clear_internetdb_cache()
+            idb_mode["ports"] = [idb_cam_port]
+            play_pos = await client.post("/api/streams/play", json={"feed_id": idb_feed_id}, headers=tor_post_headers)
+            assert play_pos.status_code == 200
+            assert play_pos.json().get("availability_status") == "available", play_pos.json()
+            feed_after_pos = (await client.get(f"/api/feeds/{idb_feed_id}")).json()
+            assert feed_after_pos["availability_status"] == "available"
+
+            # 19c. Real TCP port_ok=True with InternetDB 404 still allows stream (not overwritten to unavailable)
+            shodan_service.clear_internetdb_cache()
+            idb_mode["ports"] = None
+            play_404 = await client.post("/api/streams/play", json={"feed_id": idb_feed_id}, headers=tor_post_headers)
+            assert play_404.status_code == 200
+            assert play_404.json().get("status") == "http_stream", play_404.json()
+            assert play_404.json().get("availability_status") != "unavailable", play_404.json()
+
+            # 19c-bis. Ambiguous tor_exit_rejected + negative InternetDB marks unavailable in DB
+            shodan_service.clear_internetdb_cache()
+            idb_mode["ports"] = [80, 443]
+            orig_check_port = tor_service.check_port_reachable
+            async def _fake_exit_rejected(*args, **kwargs):
+                return False, "tor_exit_rejected"
+            tor_service.check_port_reachable = _fake_exit_rejected
+            try:
+                play_exit_rej = await client.post("/api/streams/play", json={"feed_id": idb_feed_id}, headers=tor_post_headers)
+                assert play_exit_rej.status_code == 200
+                assert play_exit_rej.json().get("availability_status") == "unavailable", play_exit_rej.json()
+                feed_after_rej = (await client.get(f"/api/feeds/{idb_feed_id}")).json()
+                assert feed_after_rej["availability_status"] == "unavailable"
+            finally:
+                tor_service.check_port_reachable = orig_check_port
+
+            # 19d. Case A HTTP offline after TCP SYN pass + InternetDB available -> marked unavailable in DB
+            async def handle_drop_tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+            drop_http_srv = await asyncio.start_server(handle_drop_tcp, "127.0.0.1", 0)
+            drop_http_port = drop_http_srv.sockets[0].getsockname()[1]
+            drop_http_id = f"test_drop_http_{drop_http_port}"
+
+            drop_rtsp_srv = await asyncio.start_server(handle_drop_tcp, "127.0.0.1", 0)
+            drop_rtsp_port = drop_rtsp_srv.sockets[0].getsockname()[1]
+            drop_rtsp_id = f"test_drop_rtsp_{drop_rtsp_port}"
+
+            try:
+                async with AsyncSessionLocal() as db_sess:
+                    db_sess.add(CameraFeedModel(
+                        id=drop_http_id,
+                        ip="127.0.0.1",
+                        port=drop_http_port,
+                        product="Drop HTTP Cam",
+                        rtsp_url=f"http://127.0.0.1:{drop_http_port}/",
+                        stream_path=drop_http_id,
+                        country_code="IT",
+                        country_name="Italy",
+                    ))
+                    db_sess.add(CameraFeedModel(
+                        id=drop_rtsp_id,
+                        ip="127.0.0.1",
+                        port=drop_rtsp_port,
+                        product="Drop RTSP Cam",
+                        rtsp_url=f"rtsp://127.0.0.1:{drop_rtsp_port}/",
+                        stream_path=drop_rtsp_id,
+                        country_code="IT",
+                        country_name="Italy",
+                    ))
+                    await db_sess.commit()
+
+                shodan_service.clear_internetdb_cache()
+                idb_mode["ports"] = [drop_http_port, drop_rtsp_port, idb_cam_port]
+
+                res_drop_http = await client.post("/api/streams/play", json={"feed_id": drop_http_id}, headers=tor_post_headers)
+                assert res_drop_http.status_code == 200
+                j_http = res_drop_http.json()
+                assert j_http["status"] == "offline", j_http
+                assert j_http["availability_status"] == "unavailable", j_http
+                feed_http_db = (await client.get(f"/api/feeds/{drop_http_id}")).json()
+                assert feed_http_db["availability_status"] == "unavailable", feed_http_db
+
+                # 19e. Case B RTSP offline after TCP SYN pass + InternetDB available -> marked unavailable in DB
+                res_drop_rtsp = await client.post("/api/streams/play", json={"feed_id": drop_rtsp_id}, headers=tor_post_headers)
+                assert res_drop_rtsp.status_code == 200
+                j_rtsp = res_drop_rtsp.json()
+                assert j_rtsp["status"] == "offline", j_rtsp
+                assert j_rtsp["availability_status"] == "unavailable", j_rtsp
+                feed_rtsp_db = (await client.get(f"/api/feeds/{drop_rtsp_id}")).json()
+                assert feed_rtsp_db["availability_status"] == "unavailable", feed_rtsp_db
+
+                # 19f. POST /api/feeds/{id}/availability marks runtime-offline feed unavailable in DB
+                shodan_service.clear_internetdb_cache()
+                play_reavail = await client.post("/api/streams/play", json={"feed_id": idb_feed_id}, headers=tor_post_headers)
+                assert play_reavail.status_code == 200
+                assert play_reavail.json().get("availability_status") == "available"
+
+                rt_rep = await client.post(
+                    f"/api/feeds/{idb_feed_id}/availability",
+                    json={"availability_status": "unavailable"},
+                    headers=tor_post_headers,
+                )
+                assert rt_rep.status_code == 200, rt_rep.text
+                assert rt_rep.json()["availability_status"] == "unavailable"
+                assert (await client.get(f"/api/feeds/{idb_feed_id}")).json()["availability_status"] == "unavailable"
+
+                # 19h. Unavailable camera recovers back to available when live stream or availability check succeeds
+                rt_rec = await client.post(
+                    f"/api/feeds/{idb_feed_id}/availability",
+                    json={"availability_status": "available"},
+                    headers=tor_post_headers,
+                )
+                assert rt_rec.status_code == 200, rt_rec.text
+                assert rt_rec.json()["availability_status"] == "available"
+                assert (await client.get(f"/api/feeds/{idb_feed_id}")).json()["availability_status"] == "available"
+
+                from sqlalchemy import select
+                async with AsyncSessionLocal() as db_sess:
+                    res_f = await db_sess.execute(select(CameraFeedModel).where(CameraFeedModel.id == idb_feed_id))
+                    row_f = res_f.scalar_one()
+                    row_f.availability_status = "unavailable"
+                    await db_sess.commit()
+
+                proxy_stream_ok = await client.get(f"/api/proxy/stream?feed_id={idb_feed_id}")
+                assert proxy_stream_ok.status_code == 200
+                assert (await client.get(f"/api/feeds/{idb_feed_id}")).json()["availability_status"] == "available"
+
+                # Also verify web portal recovery when InternetDB returns inconclusive (503) and HTTP probe succeeds
+                async with AsyncSessionLocal() as db_sess:
+                    res_f = await db_sess.execute(select(CameraFeedModel).where(CameraFeedModel.id == idb_feed_id))
+                    row_f = res_f.scalar_one()
+                    row_f.availability_status = "unavailable"
+                    await db_sess.commit()
+                shodan_service.clear_internetdb_cache()
+                idb_mode["ports"] = "error"
+                web_rec = await client.get(f"/api/proxy/web?feed_id={idb_feed_id}&format=json")
+                assert web_rec.status_code == 200
+                assert web_rec.json().get("availability_status") == "available"
+                assert (await client.get(f"/api/feeds/{idb_feed_id}")).json()["availability_status"] == "available"
+
+                # 19g. /api/proxy/web and /api/proxy/stream 502 unreachable mark feed unavailable in DB
+                idb_cam_srv.close()
+                await idb_cam_srv.wait_closed()
+                shodan_service.clear_internetdb_cache()
+                async with AsyncSessionLocal() as db_sess:
+                    res_f = await db_sess.execute(select(CameraFeedModel).where(CameraFeedModel.id == idb_feed_id))
+                    row_f = res_f.scalar_one()
+                    row_f.availability_status = "available"
+                    await db_sess.commit()
+
+                proxy_stream_fail = await client.get(f"/api/proxy/stream?feed_id={idb_feed_id}")
+                assert proxy_stream_fail.status_code == 502
+                assert (await client.get(f"/api/feeds/{idb_feed_id}")).json()["availability_status"] == "unavailable"
+
+                async with AsyncSessionLocal() as db_sess:
+                    res_f = await db_sess.execute(select(CameraFeedModel).where(CameraFeedModel.id == idb_feed_id))
+                    row_f = res_f.scalar_one()
+                    row_f.availability_status = "available"
+                    await db_sess.commit()
+
+                proxy_web_fail = await client.get(f"/api/proxy/web?feed_id={idb_feed_id}&format=json")
+                assert proxy_web_fail.status_code == 502
+                assert proxy_web_fail.json().get("availability_status") == "unavailable"
+                assert (await client.get(f"/api/feeds/{idb_feed_id}")).json()["availability_status"] == "unavailable"
+            finally:
+                try:
+                    await client.post(
+                        "/api/feeds/batch-delete",
+                        json={"feed_ids": [drop_http_id, drop_rtsp_id]},
+                        headers=tor_admin_headers,
+                    )
+                except Exception:
+                    pass
+                drop_http_srv.close()
+                await drop_http_srv.wait_closed()
+                drop_rtsp_srv.close()
+                await drop_rtsp_srv.wait_closed()
+
+            print("    -> InternetDB + post-preflight & runtime offline DB availability persistence verified")
+        finally:
+            await shodan_service.aclose()
+            shodan_service.internetdb_base_url = orig_idb_base
+            shodan_service.clear_internetdb_cache()
+            try:
+                await client.post("/api/feeds/batch-delete", json={"feed_ids": [idb_feed_id]}, headers=tor_admin_headers)
+            except Exception:
+                pass
+            idb_srv.close()
+            await idb_srv.wait_closed()
+            idb_cam_srv.close()
+            await idb_cam_srv.wait_closed()
+
+        # 20. Verify Hipcam vendor profile, bogus RTSP 200+WWW-Authenticate rejection, and newest-first feed ordering
+        print("[*] Testing Hipcam profile, RTSP 200/SDP validation, and feeds last_seen ordering...")
+        from backend.services.rtsp_resolver import rtsp_resolver, VENDOR_RTSP_PROFILES
+        assert rtsp_resolver.detect_vendor_key("Hipcam RTSP Camera") == "hipcam"
+        assert VENDOR_RTSP_PROFILES["hipcam"]["paths"][0] == "/11"
+        assert not rtsp_resolver._is_rtsp_200(
+            'RTSP/1.0 200 OK\r\nServer: H264DVR 1.0\r\nWWW-Authenticate: Digest realm="x", nonce="y\r\n\r\n'
+        )
+        assert rtsp_resolver._is_rtsp_200("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: 10\r\n\r\n")
+        assert rtsp_resolver._is_rtsp_200("RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n")
+
+        feeds_p1 = (await client.get("/api/feeds?limit=50")).json()["items"]
+        seen_vals = [it.get("last_seen") or "" for it in feeds_p1 if it.get("last_seen")]
+        assert seen_vals == sorted(seen_vals, reverse=True), f"Feeds not sorted newest-first: {seen_vals[:5]}"
+        print("    -> Hipcam profile, RTSP 200 validation, and newest-first ordering verified")
 
     print("\n[✓] ALL TESTS PASSED SUCCESSFULLY!")
 

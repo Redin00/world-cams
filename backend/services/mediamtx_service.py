@@ -82,10 +82,21 @@ class MediaMTXService:
         except Exception:
             return False
 
+    async def ensure_all_others_path(self) -> None:
+        """Ensure MediaMTX keeps its catch-all dynamic path config (`all_others`)."""
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                chk = await client.get(f"{self.api_url}/v3/config/paths/get/all_others")
+                if chk.status_code == 404:
+                    await client.post(f"{self.api_url}/v3/config/paths/add/all_others", json={})
+        except Exception:
+            pass
+
     async def start(self):
         """Start MediaMTX binary if not already running."""
         if await self.is_running():
             logger.info("MediaMTX is already running and reachable.")
+            await self.ensure_all_others_path()
             return
 
         bin_path = Path(settings.MEDIAMTX_PATH)
@@ -714,11 +725,13 @@ class MediaMTXService:
                         if res.status_code == 200:
                             for item in res.json().get("items", []):
                                 name = item.get("name")
-                                if name:
+                                if name and name != "all_others":
                                     names.add(name)
                     except Exception:
                         pass
                 for name in names:
+                    if name == "all_others":
+                        continue
                     clean = re.sub(r"[^a-zA-Z0-9_-]", "_", name).strip("_")
                     if clean:
                         try:

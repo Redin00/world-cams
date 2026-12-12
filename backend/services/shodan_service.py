@@ -8,7 +8,7 @@ import json
 import re
 import urllib.parse
 from collections import OrderedDict
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Tuple, Set
 import httpx
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
@@ -34,6 +34,7 @@ class CameraReconService:
         self.session_cookie: Optional[str] = getattr(settings, "SHODAN_SESSION_COOKIE", None)
         self.base_url = "https://api.shodan.io"
         self.web_base_url = "https://www.shodan.io"
+        self.internetdb_base_url = "https://internetdb.shodan.io"
         self._last_request_time: float = 0.0
         self._rate_limit_interval: float = 1.05
         self._rate_lock: asyncio.Lock = asyncio.Lock()
@@ -41,11 +42,15 @@ class CameraReconService:
         self._preview_cache: OrderedDict[Tuple[str, int], Tuple[float, int, Optional[bytes], str]] = OrderedDict()
         self._preview_cache_max = 500
         self._preview_inflight: Dict[Tuple[str, int], asyncio.Task] = {}
+        self._internetdb_cache: OrderedDict[str, Tuple[float, Set[int]]] = OrderedDict()
+        self._internetdb_cache_max = 500
+        self._internetdb_inflight: Dict[str, asyncio.Task] = {}
         self._preview_pace_lock: asyncio.Lock = asyncio.Lock()
         self._last_preview_fetch_ts: float = 0.0
         self._preview_min_interval: float = 0.45
         self._preview_direct_client: Optional[httpx.AsyncClient] = None
         self._web_preview_direct_blocked_until: float = 0.0
+        self._pending_import_previews: Dict[Tuple[str, int], Tuple[bytes, str]] = {}
         self.headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -459,6 +464,24 @@ class CameraReconService:
         port = match.get("port", 554)
         loc = match.get("location", {})
         org = match.get("org", "Unknown")
+
+        # Extract embedded base64 screenshot if returned by Shodan API search match
+        sc = (match.get("opts") or {}).get("screenshot") or match.get("screenshot")
+        if isinstance(sc, dict):
+            b64_raw = sc.get("data") or ""
+            if isinstance(b64_raw, str) and b64_raw:
+                if b64_raw.startswith("data:") and ";base64," in b64_raw:
+                    b64_raw = b64_raw.split(";base64,", 1)[1]
+                try:
+                    decoded = base64.b64decode(b64_raw, validate=False)
+                    safe_ctype = self._detect_valid_image_type(decoded, str(sc.get("mime") or "image/jpeg"))
+                    if safe_ctype:
+                        p_int = int(port)
+                        self._put_preview_cache((str(ip), p_int), 200, decoded, safe_ctype, 1800.0)
+                        self._pending_import_previews[(str(ip), p_int)] = (decoded, safe_ctype)
+                except Exception:
+                    pass
+
         return {
             "id": f"shodan-{ip.replace('.', '-')}-{port}",
             "ip": ip,
@@ -539,6 +562,127 @@ class CameraReconService:
         self._preview_cache.clear()
         self._web_preview_direct_blocked_until = 0.0
 
+    def clear_internetdb_cache(self) -> None:
+        self._internetdb_cache.clear()
+
+    def _put_internetdb_cache(self, ip: str, ports: Set[int], ttl: float = 120.0) -> None:
+        self._internetdb_cache[str(ip)] = (time.monotonic() + ttl, ports)
+        self._internetdb_cache.move_to_end(str(ip))
+        while len(self._internetdb_cache) > self._internetdb_cache_max:
+            self._internetdb_cache.popitem(last=False)
+
+    async def check_internetdb_port(
+        self,
+        ip: str,
+        port: int,
+        base_url_override: Optional[str] = None,
+    ) -> Optional[str]:
+        """
+        Query Shodan InternetDB (free, no API key required) for an IP's open ports.
+        Returns:
+        - "available"   if Shodan InternetDB reports `port` open on `ip`
+        - "unavailable" if Shodan returns 404 or does not list `port` in `ports`
+        - None          if inconclusive (non-public IP, network error, 429, or 5xx)
+        """
+        clean_ip = str(ip or "").strip().strip("[]")
+        if not clean_ip:
+            return None
+
+        base_idb = (base_url_override or self.internetdb_base_url).rstrip("/")
+        if not base_url_override and base_idb == "https://internetdb.shodan.io":
+            try:
+                ip_obj = ipaddress.ip_address(clean_ip)
+                if (
+                    ip_obj.is_private
+                    or ip_obj.is_loopback
+                    or ip_obj.is_link_local
+                    or ip_obj.is_multicast
+                    or ip_obj.is_unspecified
+                    or ip_obj.is_reserved
+                ):
+                    return None
+            except ValueError:
+                return None
+
+        target_port = int(port)
+        if not base_url_override:
+            cached = self._internetdb_cache.get(clean_ip)
+            if cached:
+                exp, ports_set = cached
+                if time.monotonic() < exp:
+                    self._internetdb_cache.move_to_end(clean_ip)
+                    return "available" if target_port in ports_set else "unavailable"
+                self._internetdb_cache.pop(clean_ip, None)
+
+        inflight = None if base_url_override else self._internetdb_inflight.get(clean_ip)
+        if inflight is not None:
+            ports_set = await inflight
+            if ports_set is None:
+                return None
+            return "available" if target_port in ports_set else "unavailable"
+
+        async def _query_idb() -> Optional[Set[int]]:
+            url = f"{base_idb}/{urllib.parse.quote(clean_ip, safe='')}"
+            try:
+                client = self._get_preview_direct_client()
+                resp = await client.get(
+                    url,
+                    headers={
+                        "User-Agent": self.headers["User-Agent"],
+                        "Accept": "application/json",
+                    },
+                    timeout=2.5,
+                )
+                if resp.status_code == 404:
+                    if not base_url_override:
+                        self._put_internetdb_cache(clean_ip, set(), ttl=120.0)
+                    return set()
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                raw_ports = data.get("ports") or []
+                parsed_ports: Set[int] = set()
+                for p in raw_ports:
+                    try:
+                        parsed_ports.add(int(p))
+                    except (ValueError, TypeError):
+                        pass
+                if not base_url_override:
+                    self._put_internetdb_cache(clean_ip, parsed_ports, ttl=120.0)
+                return parsed_ports
+            except Exception as e:
+                logger.debug(f"InternetDB lookup notice for {clean_ip}:{target_port}: {e}")
+                return None
+
+        if base_url_override:
+            ports_res = await _query_idb()
+        else:
+            task = asyncio.create_task(_query_idb())
+            self._internetdb_inflight[clean_ip] = task
+            try:
+                ports_res = await task
+            finally:
+                self._internetdb_inflight.pop(clean_ip, None)
+
+        if ports_res is None:
+            return None
+        return "available" if target_port in ports_res else "unavailable"
+
+    def pop_pending_import_previews(
+        self, endpoints: Optional[List[Tuple[str, int]]] = None
+    ) -> Dict[Tuple[str, int], Tuple[bytes, str]]:
+        """Retrieve and clear any screenshot bytes extracted from Shodan API search results."""
+        if endpoints is None:
+            items = dict(self._pending_import_previews)
+            self._pending_import_previews.clear()
+            return items
+        matched: Dict[Tuple[str, int], Tuple[bytes, str]] = {}
+        for ep in endpoints:
+            val = self._pending_import_previews.pop(ep, None)
+            if val is not None:
+                matched[ep] = val
+        return matched
+
     async def aclose(self) -> None:
         if self._preview_direct_client is not None and not self._preview_direct_client.is_closed:
             await self._preview_direct_client.aclose()
@@ -563,6 +707,7 @@ class CameraReconService:
         present on the host banner.
         """
         if not self.api_key:
+            logger.debug(f"[PREVIEW] Shodan API fallback skipped for {ip}:{port} (SHODAN_API_KEY not configured) -> 403")
             return None, "", 403
 
         host_url = f"{self.base_url.rstrip('/')}/shodan/host/{urllib.parse.quote(str(ip), safe='')}"
@@ -570,6 +715,7 @@ class CameraReconService:
             await self._wait_for_rate_limit()
             client = self._get_preview_direct_client()
             resp = await client.get(host_url, params={"key": self.api_key})
+            logger.debug(f"[PREVIEW] Shodan API GET {host_url} -> HTTP {resp.status_code}")
 
             if resp.status_code == 429:
                 return None, "", 429
@@ -626,6 +772,7 @@ class CameraReconService:
         ip: str,
         port: int,
         base_url_override: Optional[str] = None,
+        force_refresh: bool = False,
     ) -> Tuple[Optional[bytes], str, int]:
         """
         Fetch cached or live Shodan host screenshot from:
@@ -637,12 +784,15 @@ class CameraReconService:
         Returns (image_bytes, content_type, status_code).
         """
         cache_key = (str(ip), int(port))
-        if not base_url_override:
+        if force_refresh and not base_url_override:
+            self._preview_cache.pop(cache_key, None)
+        elif not base_url_override:
             cached = self._preview_cache.get(cache_key)
             if cached:
                 exp, st, img_bytes, ctype = cached
                 if time.monotonic() < exp:
                     self._preview_cache.move_to_end(cache_key)
+                    logger.debug(f"[PREVIEW] Shodan memory cache HIT {ip}:{port} -> status={st} ttl={exp - time.monotonic():.1f}s")
                     return img_bytes, ctype, st
                 self._preview_cache.pop(cache_key, None)
 
@@ -657,6 +807,10 @@ class CameraReconService:
         async def _do_fetch() -> Tuple[Optional[bytes], str, int]:
             # If www.shodan.io recently returned 403 on this server/VPS IP, skip straight to official API fallback
             if not base_url_override and time.monotonic() < self._web_preview_direct_blocked_until:
+                logger.debug(
+                    f"[PREVIEW] www.shodan.io 403 cooldown active for {ip}:{port} "
+                    f"(remaining={self._web_preview_direct_blocked_until - time.monotonic():.1f}s, api_key={bool(self.api_key)})"
+                )
                 if self.api_key:
                     return await self._fetch_screenshot_via_shodan_api(ip, int(port))
                 return None, "", 403
@@ -691,12 +845,14 @@ class CameraReconService:
                 resp = None
                 for _ in range(3):
                     resp = await client.get(curr_url, headers=headers)
+                    logger.debug(f"[PREVIEW] Shodan web GET {curr_url} -> HTTP {resp.status_code}")
                     if resp.status_code in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("location", "")
                         if not loc:
                             return None, "", 404
                         next_url = urllib.parse.urljoin(curr_url, loc)
                         np = urllib.parse.urlparse(next_url)
+                        logger.debug(f"[PREVIEW] Shodan redirect -> {next_url}")
                         if np.scheme not in allowed_schemes or not np.hostname:
                             return None, "", 404
                         # Shodan redirects unauthenticated/missing previews to /login or /account
@@ -723,7 +879,7 @@ class CameraReconService:
                     return None, "", 429
 
                 if resp.status_code == 403:
-                    logger.info(f"www.shodan.io returned 403 Forbidden for {ip}:{port}")
+                    logger.info(f"www.shodan.io returned 403 Forbidden for {ip}:{port} (api_fallback={bool(self.api_key and not base_url_override)})")
                     if not base_url_override:
                         self._web_preview_direct_blocked_until = time.monotonic() + 300.0
                     if self.api_key and not base_url_override:

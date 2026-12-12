@@ -1,4 +1,4 @@
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 class CameraFeedBase(BaseModel):
@@ -31,6 +31,9 @@ class CameraFeedResponse(CameraFeedBase):
     id: str
     hls_url: Optional[str] = None
     webrtc_url: Optional[str] = None
+    has_preview: bool = False
+    availability_status: str = "unknown"
+    availability_checked_at: Optional[str] = None
 
 class CameraFeedUpdate(BaseModel):
     is_favorite: Optional[bool] = None
@@ -88,6 +91,7 @@ class StreamResponse(BaseModel):
     playback_mode: Optional[str] = "webrtc"
     proxy_hls_url: Optional[str] = None
     proxy_whep_url: Optional[str] = None
+    availability_status: Optional[str] = "unknown"
 
 class ResolveRtspRequest(BaseModel):
     feed_id: Optional[str] = None
@@ -105,6 +109,12 @@ class ResolveRtspResponse(BaseModel):
     auth: Optional[str] = None
     message: str
     feed_id: Optional[str] = None
+    tor_exit_rejected: bool = False
+    availability_status: Optional[str] = None
+
+
+class FeedAvailabilityUpdate(BaseModel):
+    availability_status: Literal["available", "unavailable"] = "unavailable"
 
 class RetryCredentialsRequest(BaseModel):
     feed_id: Optional[str] = None

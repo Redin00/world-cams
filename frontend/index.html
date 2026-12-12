@@ -16,7 +16,7 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"/>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="/css/styles.css?v=8812">
+  <link rel="stylesheet" href="/css/styles.css?v=8819">
 
   <!-- Scripts -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -230,6 +230,20 @@
 
       <div class="feed-card-list" id="feed-grid">
         <!-- Dynamically rendered camera cards -->
+      </div>
+      <div class="feed-pagination-bar" id="feed-pagination-bar" style="display:none;">
+        <div class="pagination-nav-group">
+          <button type="button" class="btn-icon btn-page" id="btn-page-first" title="First page" aria-label="First page">&laquo;</button>
+          <button type="button" class="btn-icon btn-page" id="btn-page-prev" title="Previous page" aria-label="Previous page">&lsaquo;</button>
+          <span class="pagination-status" id="pagination-status">Page 1 / 1</span>
+          <button type="button" class="btn-icon btn-page" id="btn-page-next" title="Next page" aria-label="Next page">&rsaquo;</button>
+          <button type="button" class="btn-icon btn-page" id="btn-page-last" title="Last page" aria-label="Last page">&raquo;</button>
+        </div>
+        <form class="pagination-jump-form" id="pagination-jump-form">
+          <label class="pagination-jump-label" for="pagination-page-input">Go to</label>
+          <input type="number" class="pagination-page-input" id="pagination-page-input" min="1" step="1" value="1" aria-label="Go to page number">
+          <button type="submit" class="btn btn-secondary btn-sm btn-page-go" id="btn-page-go">Go</button>
+        </form>
       </div>
     </aside>
 
@@ -700,6 +714,7 @@
         <span>Loading Shodan preview...</span>
       </div>
       <span class="preview-source-pill">SHODAN SCREENSHOT</span>
+      <span class="hover-unavailable-badge" id="feed-hover-unavailable-badge" style="display: none;">CAM UNAVAILABLE</span>
     </div>
     <div class="hover-preview-meta">
       <div class="hover-preview-title" id="feed-hover-preview-title">--</div>
@@ -731,10 +746,10 @@
   </nav>
 
   <!-- Application Logic Modules (Cache-busting version) -->
-  <script src="/js/player.js?v=8820"></script>
-  <script src="/js/preview.js?v=8803"></script>
-  <script src="/js/map.js?v=8805"></script>
+  <script src="/js/player.js?v=8823"></script>
+  <script src="/js/preview.js?v=8804"></script>
+  <script src="/js/map.js?v=8807"></script>
   <script src="/js/education.js?v=8800"></script>
-  <script src="/js/app.js?v=8819"></script>
+  <script src="/js/app.js?v=8825"></script>
 </body>
 </html>

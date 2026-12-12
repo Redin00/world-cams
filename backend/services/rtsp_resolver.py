@@ -292,6 +292,17 @@ VENDOR_RTSP_PROFILES: Dict[str, Dict[str, Any]] = {
         ],
         "creds": [("admin", "admin")]
     },
+    "hipcam": {
+        "ports": [554, 8554],
+        "paths": [
+            "/11",
+            "/12",
+            "/onvif1",
+            "/live/ch0",
+            "/stream1",
+        ],
+        "creds": [("admin", ""), ("admin", "admin"), ("admin", "123456"), ("admin", "12345")]
+    },
     "dlink": {
         "ports": [554, 8554],
         "paths": [
@@ -465,6 +476,8 @@ class VendorRtspResolver:
             return "pelco"
         if "kedacom" in p:
             return "kedacom"
+        if "hipcam" in p:
+            return "hipcam"
         if any(k in p for k in ["d-link", "dlink"]):
             return "dlink"
         return "generic"
@@ -597,7 +610,19 @@ class VendorRtspResolver:
 
     @staticmethod
     def _is_rtsp_200(resp_str: str) -> bool:
-        return bool(re.match(r"^RTSP/\d\.\d\s+200\b", resp_str or ""))
+        if not re.match(r"^RTSP/\d\.\d\s+200\b", resp_str or ""):
+            return False
+        # Buggy DVRs (e.g. Xiongmai H264DVR) can return "RTSP/1.0 200 OK" alongside a
+        # WWW-Authenticate challenge and no SDP payload instead of "401 Unauthorized".
+        if re.search(r"(?im)^WWW-Authenticate:", resp_str or ""):
+            has_sdp = bool(
+                re.search(r"(?im)^Content-Type:\s*application/sdp\b", resp_str or "")
+                or re.search(r"(?im)^Content-Length:\s*[1-9]\d*", resp_str or "")
+            )
+            if not has_sdp:
+                logger.debug("[RTSP] Rejected RTSP 200 OK containing WWW-Authenticate without SDP payload")
+                return False
+        return True
 
     @staticmethod
     def _is_rtsp_401(resp_str: str) -> bool:
@@ -636,7 +661,8 @@ class VendorRtspResolver:
                 break
             try:
                 chunk = await asyncio.wait_for(reader.read(min(2048, max_header_bytes - len(buf))), timeout=remaining)
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, ConnectionError, OSError):
+                eof = True
                 break
             if not chunk:
                 eof = True
@@ -661,7 +687,7 @@ class VendorRtspResolver:
                 return hdr_str, b"", True
             try:
                 chunk = await asyncio.wait_for(reader.read(min(4096, body_len - len(rest))), timeout=remaining)
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, ConnectionError, OSError):
                 return hdr_str, b"", True
             if not chunk:
                 return hdr_str, b"", True
@@ -678,6 +704,10 @@ class VendorRtspResolver:
         if isinstance(exc, TorSocksConnectError) and exc.reply_code == 5:
             return True
         return False
+
+    @staticmethod
+    def _is_tor_exit_rejected(exc: BaseException) -> bool:
+        return isinstance(exc, TorSocksConnectError) and getattr(exc, "reply_code", None) == 2
 
     async def _probe_paths_persistent(
         self,
@@ -778,9 +808,9 @@ class VendorRtspResolver:
                         await _close_conn()
                         if self._is_hard_refused(exc):
                             hard_refused = True
-                            return {"resolved": False, "tested": tested + 1, "reachable": False, "hard_refused": True, "auth_401": auth_401}
+                            return {"resolved": False, "tested": tested + 1, "reachable": False, "hard_refused": True, "tor_exit_rejected": False, "auth_401": auth_401}
                         if not reachable:
-                            return {"resolved": False, "tested": tested + 1, "reachable": False, "hard_refused": False, "auth_401": auth_401}
+                            return {"resolved": False, "tested": tested + 1, "reachable": False, "hard_refused": False, "tor_exit_rejected": self._is_tor_exit_rejected(exc), "auth_401": auth_401}
                         if attempt == 1:
                             break
 
@@ -890,6 +920,7 @@ class VendorRtspResolver:
                     "tested": 1,
                     "reachable": False,
                     "hard_refused": self._is_hard_refused(exc),
+                    "tor_exit_rejected": self._is_tor_exit_rejected(exc),
                     "auth_401": auth_401,
                     "aborted": False,
                 }
@@ -901,9 +932,23 @@ class VendorRtspResolver:
                 f"User-Agent: {user_agent}\r\n"
                 f"Accept: application/sdp\r\n\r\n"
             )
-            writer.write(req0.encode())
-            await writer.drain()
-            resp0, leftover, closed0 = await self._read_rtsp_message(reader, req_timeout, leftover=leftover)
+            try:
+                writer.write(req0.encode())
+                await writer.drain()
+                resp0, leftover, closed0 = await self._read_rtsp_message(reader, req_timeout, leftover=leftover)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                await _close_first()
+                return {
+                    "resolved": False,
+                    "tested": 1,
+                    "reachable": False,
+                    "hard_refused": self._is_hard_refused(exc),
+                    "tor_exit_rejected": self._is_tor_exit_rejected(exc),
+                    "auth_401": auth_401,
+                    "aborted": False,
+                }
             first_rtt = max(0.05, time.monotonic() - t_req0)
             tested += 1
 
@@ -965,7 +1010,7 @@ class VendorRtspResolver:
         if keepalive_supported:
             if is_tor:
                 remaining = remaining[:14]
-            worker_count = min(2 if is_tor else 4, len(remaining))
+            worker_count = min(2, len(remaining))
             stop_event = asyncio.Event()
             adaptive_req_to = max(2.0, min(4.0, first_rtt * 4.5)) if is_tor else req_timeout
             slices = [remaining[i::worker_count] for i in range(worker_count)]
@@ -997,11 +1042,13 @@ class VendorRtspResolver:
         # Step 3B: One-shot camera -> clean fresh-socket batches on the warm Tor circuit (zero keep-alive hangs)
         if is_tor:
             remaining = remaining[:11]
-        batch_size = 3 if is_tor else 6
+        batch_size = 2 if is_tor else 3
         batch_timeout = max(4.5, min(7.0, first_rtt * 5.0 + 2.0)) if is_tor else timeout
         for i in range(0, len(remaining), batch_size):
             if disconnect_check and await disconnect_check():
                 return {"resolved": False, "tested": tested, "reachable": reachable, "hard_refused": False, "auth_401": auth_401, "aborted": True}
+            if i > 0 and not is_tor:
+                await asyncio.sleep(0.05)
             batch = remaining[i:i + batch_size]
             tasks = [asyncio.create_task(self.probe_rtsp_path(host, port, p, creds=None, timeout=batch_timeout)) for p in batch]
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1255,6 +1302,7 @@ class VendorRtspResolver:
                 except Exception:
                     pass
                 resolved_url = f"rtsp://{creds[0]}:{creds[1]}@{host}:{port}{path}" if creds else uri
+                logger.debug(f"[RTSP] probe_rtsp_path {host}:{port}{path} -> 200 OK (creds={bool(creds)})")
                 return True, 200, resolved_url, None, None
 
             # If rejected with 401 Unauthorized, extract Digest realm, nonce, optional qop, and algorithm
@@ -1325,6 +1373,7 @@ class VendorRtspResolver:
 
             tokens = resp_str.split(None, 2)
             code = int(tokens[1]) if len(tokens) > 1 and tokens[1].isdigit() else 0
+            logger.debug(f"[RTSP] probe_rtsp_path {host}:{port}{path} -> code={code}")
             return False, code, uri, realm, nonce
         except HTTPException:
             raise
@@ -1563,6 +1612,7 @@ class VendorRtspResolver:
         auth_required_candidates: List[Tuple[str, Optional[str], Optional[str]]] = []  # (path, realm, nonce)
         rtsp_reachable = False
         hard_refused = False
+        tor_exit_rejected = False
 
         # =====================================================================
         # Phase 1: RTSP Probing (Ports 554, 8554 or explicit non-web rtsp:// URLs)
@@ -1580,6 +1630,7 @@ class VendorRtspResolver:
             tested_count += int(probe_res.get("tested", 0))
             rtsp_reachable = bool(probe_res.get("reachable"))
             hard_refused = bool(probe_res.get("hard_refused"))
+            tor_exit_rejected = bool(probe_res.get("tor_exit_rejected"))
             for item in probe_res.get("auth_401", []):
                 if not any(existing[0] == item[0] for existing in auth_required_candidates):
                     auth_required_candidates.append(item)
@@ -1604,6 +1655,7 @@ class VendorRtspResolver:
                     "resolved": False,
                     "reachable": rtsp_reachable,
                     "hard_refused": hard_refused,
+                    "tor_exit_rejected": tor_exit_rejected,
                     "protocol": "aborted",
                     "stream_url": current_url,
                     "vendor": vendor_key,
@@ -1799,6 +1851,7 @@ class VendorRtspResolver:
             "resolved": False,
             "reachable": rtsp_reachable,
             "hard_refused": hard_refused,
+            "tor_exit_rejected": tor_exit_rejected,
             "protocol": "unknown",
             "stream_url": current_url,
             "vendor": vendor_key,
