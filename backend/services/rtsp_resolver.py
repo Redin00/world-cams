@@ -325,31 +325,7 @@ VENDOR_RTSP_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "generic": {
         "ports": [554, 8554],
-        "paths": [
-            "/onvif1",
-            "/live",
-            "/11",
-            "/Streaming/Channels/101",
-            "/cam/realmonitor?channel=1&subtype=0",
-            "/stream1",
-            "/live/ch0",
-            "/ch0_0.h264",
-            "/videoMain",
-            "/h264/ch01/main/av_stream",
-            "/h264/ch1/main/av_stream",
-            "/live.sdp",
-            "/Preview_01_main",
-            "/profile1/media.smp",
-            "/media/video1",
-            "/axis-media/media.amp",
-            "/0",
-            "/live0",
-            "/12",
-            "/stream2",
-            "/video?inst=1",
-            "/CH001.sdp",
-            "/MediaInput/h264"
-        ],
+        "paths": [],  # Populated from GENERIC_FALLBACK_PATHS below to keep a single prioritized order
         "creds": [
             ("admin", "admin"),
             ("admin", "12345"),
@@ -406,6 +382,8 @@ GENERIC_FALLBACK_PATHS: List[str] = [
     "/h264.sdp",
     "/session0?streamid=main"
 ]
+
+VENDOR_RTSP_PROFILES["generic"]["paths"] = list(GENERIC_FALLBACK_PATHS[:23])
 
 # High-probability live video stream & snapshot endpoints on HTTP web ports (80, 8080, 8050, 8000)
 WEB_SNAPSHOT_PATHS: List[str] = [
