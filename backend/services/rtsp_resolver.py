@@ -313,6 +313,16 @@ VENDOR_RTSP_PROFILES: Dict[str, Dict[str, Any]] = {
         ],
         "creds": [("admin", ""), ("admin", "admin"), ("admin", "12345")]
     },
+    "tvt": {
+        "ports": [554, 8554],
+        "paths": [
+            "/video?inst=1",
+            "/video?inst=2",
+            "/live",
+            "/onvif1"
+        ],
+        "creds": [("admin", "123456"), ("admin", "admin"), ("admin", "")]
+    },
     "generic": {
         "ports": [554, 8554],
         "paths": [
@@ -358,42 +368,43 @@ VENDOR_RTSP_PROFILES: Dict[str, Dict[str, Any]] = {
 # Exhaustive prioritized list of RTSP candidate paths across the 50 IP camera brands from SmartRTSP.
 # Tested continuously when the camera model is undetermined or when the initial stream path fails.
 GENERIC_FALLBACK_PATHS: List[str] = [
+    "/onvif1",
+    "/11",
+    "/live",
+    "/stream1",
+    "/live/ch0",
+    "/ch0_0.h264",
+    "/ch0_0.264",
     "/Streaming/Channels/101",
     "/cam/realmonitor?channel=1&subtype=0",
-    "/onvif1",
-    "/stream1",
+    "/video?inst=1",
+    "/12",
+    "/stream2",
+    "/h264/ch1/main/av_stream",
+    "/h264/ch01/main/av_stream",
+    "/live.sdp",
+    "/videoMain",
     "/Preview_01_main",
     "/h264Preview_01_main",
     "/profile1/media.smp",
     "/media/video1",
     "/axis-media/media.amp",
-    "/video?inst=1",
-    "/live.sdp",
-    "/live/ch0",
-    "/ch0_0.h264",
-    "/ch0_0.264",
-    "/videoMain",
-    "/live0",
-    "/h264/ch01/main/av_stream",
-    "/h264/ch1/main/av_stream",
-    "/CH001.sdp",
     "/0",
-    "/MediaInput/h264",
-    "/LiveMedia/ch1/Media1",
-    "/unicast/c1/s0/live",
+    "/live0",
     "/Streaming/Channels/1",
     "/Streaming/Channels/102",
     "/cam/realmonitor?channel=1&subtype=1",
-    "/stream2",
+    "/CH001.sdp",
+    "/MediaInput/h264",
+    "/LiveMedia/ch1/Media1",
+    "/unicast/c1/s0/live",
     "/Preview_01_sub",
     "/profile2/media.smp",
     "/live2.sdp",
     "/videoSub",
-    "/11",
     "/play1.sdp",
     "/h264.sdp",
-    "/session0?streamid=main",
-    "/live"
+    "/session0?streamid=main"
 ]
 
 # High-probability live video stream & snapshot endpoints on HTTP web ports (80, 8080, 8050, 8000)
@@ -478,6 +489,8 @@ class VendorRtspResolver:
             return "kedacom"
         if "hipcam" in p:
             return "hipcam"
+        if "tvt" in p:
+            return "tvt"
         if any(k in p for k in ["d-link", "dlink"]):
             return "dlink"
         return "generic"
