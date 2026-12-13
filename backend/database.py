@@ -155,6 +155,27 @@ async def get_stored_preview_endpoints(db: AsyncSession) -> Set[Tuple[str, int]]
     return {(row[0], int(row[1])) for row in res.all() if row[0] and row[1] is not None}
 
 
+async def get_stored_preview_endpoints_for_ips(
+    db: AsyncSession, ips: List[str]
+) -> Set[Tuple[str, int]]:
+    """Return stored (ip, port) preview endpoints scoped to a batch of IPs."""
+    unique_ips = sorted({str(ip) for ip in ips if ip})
+    if not unique_ips:
+        return set()
+    endpoints: Set[Tuple[str, int]] = set()
+    for i in range(0, len(unique_ips), 500):
+        chunk = unique_ips[i:i + 500]
+        res = await db.execute(
+            select(CameraPreviewModel.ip, CameraPreviewModel.port).where(
+                CameraPreviewModel.ip.in_(chunk)
+            )
+        )
+        for row in res.all():
+            if row[0] and row[1] is not None:
+                endpoints.add((row[0], int(row[1])))
+    return endpoints
+
+
 async def delete_stored_previews_for_endpoints(
     db: AsyncSession, endpoints: List[Tuple[str, int]]
 ) -> None:

@@ -6,6 +6,11 @@
 class AppController {
   constructor() {
     this.feeds = [];
+    this.totalFeedsCount = 0;
+    this.feedsLoadGen = 0;
+    this.feedsLoadAbort = null;
+    this.directPageCache = new Map();
+    this.directPageInflight = new Set();
     this.selectedFeed = null;
     this.selectedCardIds = new Set();
     this.isAdminAuthorized = false;
@@ -29,7 +34,7 @@ class AppController {
       auth_status: '',
       search: '',
       is_favorite: null,
-      limit: 25000,
+      limit: 50000,
       offset: 0
     };
 
@@ -439,11 +444,13 @@ class AppController {
         }
       }
     } catch (_) {}
-    await this.checkAdminStatus();
-    await this.checkHealth();
-    await this.loadTorStatus();
-    await this.loadFacets();
-    await this.loadFeeds();
+    await Promise.all([
+      this.checkAdminStatus(),
+      this.checkHealth(),
+      this.loadTorStatus(),
+      this.loadFacets(),
+      this.loadFeeds()
+    ]);
     if (localStorage.getItem('worldcams_hide_intro') !== '1') {
       this.openModal('modal-intro');
     }
@@ -741,6 +748,9 @@ class AppController {
     const isValid = await this.verifyToken(token);
     this.isAdminAuthorized = isValid;
     this.updateAdminUI(isValid);
+    if (isValid && this.feeds.length > 0) {
+      this.renderFeedGrid(false);
+    }
     return isValid;
   }
 
@@ -1096,8 +1106,7 @@ class AppController {
     }
   }
 
-  async loadFeeds(resetPage = true) {
-    this.updateFavoritesUIState();
+  _buildFeedParams(limit, offset = 0, compact = false, progressive = true) {
     const params = new URLSearchParams();
     if (this.currentFilters.country) params.append('country', this.currentFilters.country);
     if (this.currentFilters.org) params.append('org', this.currentFilters.org);
@@ -1108,47 +1117,159 @@ class AppController {
     if (this.currentFilters.is_favorite !== null && this.currentFilters.is_favorite !== undefined) {
       params.append('is_favorite', this.currentFilters.is_favorite);
     }
-    params.append('limit', '50000');
+    params.append('limit', String(limit));
+    params.append('offset', String(offset));
+    if (progressive) params.append('progressive', 'true');
+    if (compact) params.append('compact', 'true');
+    return params;
+  }
+
+  async _fetchDirectPage(page, gen, signal) {
+    if (this.directPageCache.has(page) || this.directPageInflight.has(page)) {
+      return;
+    }
+    this.directPageInflight.add(page);
+    const offset = (page - 1) * this.pageSize;
+    const params = this._buildFeedParams(this.pageSize, offset, false, true);
+    const token = this.getAdminToken();
+    const headers = token ? { 'X-Admin-Token': token } : {};
+    try {
+      const res = await fetch(`/api/feeds?${params.toString()}`, { headers, signal });
+      if (!res.ok || gen !== this.feedsLoadGen) return;
+      const data = await res.json();
+      if (gen !== this.feedsLoadGen) return;
+      this.directPageCache.set(page, data.items || []);
+      if (this.currentPage === page) {
+        this.renderFeedGrid(true);
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        console.error(`Failed to load page ${page}:`, err);
+      }
+    } finally {
+      this.directPageInflight.delete(page);
+    }
+  }
+
+  async loadFeeds(resetPage = true) {
+    this.updateFavoritesUIState();
+    this.feedsLoadAbort?.abort();
+    const controller = new AbortController();
+    this.feedsLoadAbort = controller;
+    const signal = controller.signal;
+    const gen = ++this.feedsLoadGen;
+    this.directPageCache.clear();
+    this.directPageInflight.clear();
+
+    const token = this.getAdminToken();
+    const headers = token ? { 'X-Admin-Token': token } : {};
+    const targetInitialPage = resetPage ? 1 : Math.max(1, this.currentPage);
 
     try {
-      const token = this.getAdminToken();
-      const headers = token ? { 'X-Admin-Token': token } : {};
-      const res = await fetch(`/api/feeds?${params.toString()}`, { headers });
-      if (res.ok) {
-        const data = await res.json();
-        this.feeds = data.items || [];
-        const totalPages = this.getTotalPages();
-        this.currentPage = resetPage
-          ? 1
-          : Math.min(Math.max(1, this.currentPage), totalPages);
-        this.feedCountEl.textContent = this.feeds.length.toLocaleString();
+      // Phase 1: Instant initial chunk (exact Page 1 size with full metadata for immediate display)
+      const firstParams = this._buildFeedParams(this.pageSize, 0, false, true);
+      const res = await fetch(`/api/feeds?${firstParams.toString()}`, { headers, signal });
+      if (!res.ok || gen !== this.feedsLoadGen) return;
 
-        // Clean selected card IDs that no longer exist
-        const currentFeedIds = new Set(this.feeds.map(f => f.id));
+      const data = await res.json();
+      if (gen !== this.feedsLoadGen) return;
+
+      const firstItems = data.items || [];
+      this.feeds = firstItems;
+      this.totalFeedsCount = Number.isFinite(Number(data.total))
+        ? Math.max(firstItems.length, Number(data.total))
+        : firstItems.length;
+
+      const totalPages = this.getTotalPages();
+      this.currentPage = Math.min(targetInitialPage, totalPages);
+
+      const isStreamingMore = this.feeds.length < this.totalFeedsCount;
+      this.feedCountEl.textContent = isStreamingMore
+        ? `${this.feeds.length.toLocaleString()} / ${this.totalFeedsCount.toLocaleString()}...`
+        : this.feeds.length.toLocaleString();
+
+      // Render initial map markers & Page 1 grid immediately
+      if (window.worldMap) {
+        window.worldMap.renderMarkers(this.feeds, this.totalFeedsCount);
+      }
+      this.renderFeedGrid(resetPage);
+
+      if (!this.selectedFeed && this.feeds.length > 0) {
+        this.selectFeed(this.feeds[0], false);
+      }
+      this.updateFilterBadgeDot();
+
+      // If caller restored a deeper page (e.g. Page 5 after deleting/favoriting), hydrate it immediately
+      if (this.currentPage > 1 && this.feeds.length < this.currentPage * this.pageSize) {
+        this._fetchDirectPage(this.currentPage, gen, signal);
+      }
+
+      // Phase 2: Stream remaining feeds in compact chunks without blocking UI interaction
+      const seenIds = new Set(this.feeds.map(f => f.id));
+      const chunkSize = 2500;
+      let offset = this.feeds.length;
+
+      while (gen === this.feedsLoadGen && !signal.aborted && offset < this.totalFeedsCount) {
+        await new Promise((r) => setTimeout(r, 0));
+        if (gen !== this.feedsLoadGen || signal.aborted) return;
+
+        const chunkParams = this._buildFeedParams(chunkSize, offset, true, true);
+        const chunkRes = await fetch(`/api/feeds?${chunkParams.toString()}`, { headers, signal });
+        if (!chunkRes.ok || gen !== this.feedsLoadGen) return;
+
+        const chunkData = await chunkRes.json();
+        if (gen !== this.feedsLoadGen) return;
+
+        const chunkItems = chunkData.items || [];
+        if (chunkItems.length === 0) break;
+
+        const addedItems = [];
+        for (const item of chunkItems) {
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            this.feeds.push(item);
+            addedItems.push(item);
+          }
+        }
+        offset += chunkItems.length;
+
+        if (window.worldMap && addedItems.length > 0) {
+          window.worldMap.appendMarkers(addedItems, this.totalFeedsCount);
+        }
+
+        const doneStreaming = offset >= this.totalFeedsCount || chunkItems.length < chunkSize;
+        this.feedCountEl.textContent = doneStreaming
+          ? this.feeds.length.toLocaleString()
+          : `${this.feeds.length.toLocaleString()} / ${this.totalFeedsCount.toLocaleString()}...`;
+        this.updatePaginationUI();
+
+        // If user was waiting on a page that wasn't cached yet and it just streamed in, render it
+        const pageStart = (this.currentPage - 1) * this.pageSize;
+        if (
+          this.feeds.length > pageStart &&
+          this.feedGrid?.querySelector('.feed-page-loading')
+        ) {
+          this.renderFeedGrid(false);
+        }
+
+        if (chunkItems.length < chunkSize) break;
+      }
+
+      if (gen === this.feedsLoadGen && !signal.aborted) {
+        this.totalFeedsCount = this.feeds.length;
+        this.feedCountEl.textContent = this.feeds.length.toLocaleString();
         for (const id of Array.from(this.selectedCardIds)) {
-          if (!currentFeedIds.has(id)) {
+          if (!seenIds.has(id)) {
             this.selectedCardIds.delete(id);
           }
         }
         this.updateBatchSelectionUI();
-
-        // Render Map Markers
-        if (window.worldMap) {
-          window.worldMap.renderMarkers(this.feeds);
-        }
-
-        // Render Feed Grid
-        this.renderFeedGrid();
-
-        // If no feed is currently selected, auto-select the first feed (without forcing tab switch on mobile)
-        if (!this.selectedFeed && this.feeds.length > 0) {
-          this.selectFeed(this.feeds[0], false);
-        }
-
-        this.updateFilterBadgeDot();
+        this.updatePaginationUI();
       }
     } catch (err) {
-      console.error('Failed to load feeds:', err);
+      if (err?.name !== 'AbortError') {
+        console.error('Failed to load feeds:', err);
+      }
     }
   }
 
@@ -1413,9 +1534,14 @@ class AppController {
     }
   }
 
+  getTotalKnownCount() {
+    return Math.max(this.feeds ? this.feeds.length : 0, this.totalFeedsCount || 0);
+  }
+
   getTotalPages() {
-    if (!this.feeds || this.feeds.length === 0) return 1;
-    return Math.max(1, Math.ceil(this.feeds.length / this.pageSize));
+    const totalCount = this.getTotalKnownCount();
+    if (totalCount === 0) return 1;
+    return Math.max(1, Math.ceil(totalCount / this.pageSize));
   }
 
   goToPage(page) {
@@ -1431,7 +1557,7 @@ class AppController {
 
   updatePaginationUI() {
     if (!this.feedPaginationBar) return;
-    const totalFeeds = this.feeds ? this.feeds.length : 0;
+    const totalFeeds = this.getTotalKnownCount();
     if (totalFeeds === 0) {
       this.feedPaginationBar.style.display = 'none';
       return;
@@ -1461,7 +1587,8 @@ class AppController {
     this.setupPreviewObserver();
     this.feedGrid.innerHTML = '';
 
-    if (this.feeds.length === 0) {
+    const totalCount = this.getTotalKnownCount();
+    if (totalCount === 0) {
       this.feedGrid.innerHTML = `
         <div style="padding: 2rem; text-align: center; color: var(--text-faint);">
           <i data-lucide="camera-off" style="width:32px;height:32px;margin-bottom:0.5rem;"></i>
@@ -1476,8 +1603,23 @@ class AppController {
     const totalPages = this.getTotalPages();
     this.currentPage = Math.min(Math.max(1, this.currentPage), totalPages);
     const startIndex = (this.currentPage - 1) * this.pageSize;
-    const endIndex = Math.min(startIndex + this.pageSize, this.feeds.length);
-    const slice = this.feeds.slice(startIndex, endIndex);
+    const expectedEnd = Math.min(startIndex + this.pageSize, totalCount);
+
+    let slice = null;
+    if (this.feeds.length >= expectedEnd || (this.feeds.length >= totalCount && startIndex < this.feeds.length)) {
+      slice = this.feeds.slice(startIndex, Math.min(startIndex + this.pageSize, this.feeds.length));
+    } else if (this.directPageCache.has(this.currentPage)) {
+      slice = this.directPageCache.get(this.currentPage);
+    } else {
+      this.feedGrid.innerHTML = `
+        <div class="feed-page-loading" style="padding: 2rem; text-align: center; color: var(--text-faint);">
+          <p>Loading page ${this.currentPage.toLocaleString()}...</p>
+        </div>
+      `;
+      this.updatePaginationUI();
+      this._fetchDirectPage(this.currentPage, this.feedsLoadGen, this.feedsLoadAbort?.signal);
+      return;
+    }
 
     const fragment = document.createDocumentFragment();
 
@@ -1938,7 +2080,7 @@ class AppController {
       auth_status: '',
       search: '',
       is_favorite: null,
-      limit: 25000,
+      limit: 50000,
       offset: 0
     };
 

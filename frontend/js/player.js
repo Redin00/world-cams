@@ -755,6 +755,26 @@ class StreamPlayer {
     if (this.auditBanner) this.auditBanner.textContent = feed.banner || 'RTSP/1.0 200 OK\r\nServer: IP Camera Streaming Server';
     if (this.auditNotes) this.auditNotes.textContent = feed.notes || 'Exposed surveillance endpoint discovered without access control restriction.';
 
+    // Hydrate full banner/notes lazily when feed came from a compact progressive chunk
+    if (feed._compact && feed.id) {
+      const token = window.app?.getAdminToken?.();
+      const hdrs = token ? { 'X-Admin-Token': token } : {};
+      fetch(`/api/feeds/${encodeURIComponent(feed.id)}`, { headers: hdrs, signal })
+        .then(r => (r.ok ? r.json() : null))
+        .then(full => {
+          if (!full) return;
+          feed.banner = full.banner || null;
+          feed.notes = full.notes || null;
+          feed.tags = full.tags || [];
+          feed._compact = false;
+          if (this.activeFeedId === targetId) {
+            if (this.auditBanner) this.auditBanner.textContent = feed.banner || 'RTSP/1.0 200 OK\r\nServer: IP Camera Streaming Server';
+            if (this.auditNotes) this.auditNotes.textContent = feed.notes || 'Exposed surveillance endpoint discovered without access control restriction.';
+          }
+        })
+        .catch(() => {});
+    }
+
     const portNum = Number(feed.port) || 554;
     const isWebPort = window.isWebCameraPort(portNum);
     const isAltRtsp = portNum === 8554;

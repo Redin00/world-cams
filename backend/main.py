@@ -13,6 +13,7 @@ from fastapi import FastAPI, Depends, HTTPException, Query, Header, status, Requ
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse, Response, HTMLResponse, JSONResponse
+from starlette.middleware.gzip import GZipMiddleware, DEFAULT_EXCLUDED_CONTENT_TYPES
 from sqlalchemy import select, func, or_, and_, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +25,7 @@ from backend.database import (
     get_stored_preview,
     upsert_stored_preview,
     get_stored_preview_endpoints,
+    get_stored_preview_endpoints_for_ips,
     delete_stored_previews_for_endpoints,
 )
 from backend.models import (
@@ -109,6 +111,14 @@ app.add_middleware(
 # WAF, Anti-Bot, Path Traversal, SQLi/XSS & CSRF Protection Middleware
 app.add_middleware(SecurityWAFMiddleware)
 
+# Compress JSON / static text responses (skipping live MJPEG & binary media)
+app.add_middleware(
+    GZipMiddleware,
+    minimum_size=1024,
+    compresslevel=5,
+    exclude_content_types=(*DEFAULT_EXCLUDED_CONTENT_TYPES, "multipart/x-mixed-replace"),
+)
+
 @app.middleware("http")
 async def add_no_cache_headers(request, call_next):
     response = await call_next(request)
@@ -156,6 +166,8 @@ async def list_feeds(
     is_favorite: Optional[bool] = Query(None, description="Filter favorites (Admin Only)"),
     limit: int = Query(50000, ge=1, le=100000),
     offset: int = Query(0, ge=0),
+    progressive: bool = Query(False, description="Honor small exact limits for progressive chunked loading"),
+    compact: bool = Query(False, description="Omit large banner/notes/tags fields for lightweight progressive chunks"),
     x_admin_token: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ):
@@ -163,8 +175,9 @@ async def list_feeds(
         check_admin_token(x_admin_token, request)
     is_admin = verify_admin_token_constant_time(x_admin_token)
 
-    # Ensure all cameras load even if an older cached browser sends limit=100
-    if limit < 1000:
+    # Ensure all cameras load even if an older cached browser sends limit=100,
+    # while allowing exact slices when progressive=true or offset > 0.
+    if limit < 1000 and not progressive and offset == 0:
         limit = 50000
 
     query = select(CameraFeedModel)
@@ -222,12 +235,22 @@ async def list_feeds(
     res = await db.execute(query)
     records = res.scalars().all()
 
-    stored_preview_endpoints = await get_stored_preview_endpoints(db)
+    if len(records) <= 3000:
+        stored_preview_endpoints = await get_stored_preview_endpoints_for_ips(
+            db, [r.ip for r in records if r.ip]
+        )
+    else:
+        stored_preview_endpoints = await get_stored_preview_endpoints(db)
 
     items = []
     for record in records:
         d = record.to_dict()
         d["has_preview"] = (record.ip, int(record.port or 0)) in stored_preview_endpoints
+        if compact:
+            d["banner"] = None
+            d["notes"] = None
+            d["tags"] = []
+            d["_compact"] = True
         if not is_admin:
             d["is_favorite"] = False
         items.append(d)

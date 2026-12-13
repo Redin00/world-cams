@@ -9,8 +9,10 @@ class ShodanPreviewManager {
     this.cache = new Map();
     this.inflight = new Map();
     this.queue = [];
-    this.activeCount = 0;
-    this.maxConcurrent = 1;
+    this.activeLocalCount = 0;
+    this.activeExternalCount = 0;
+    this.maxLocalConcurrent = 4;
+    this.maxExternalConcurrent = 1;
     this.bgGapMs = 750;
     this.lastNetworkAt = 0;
     this.bgPauseUntil = 0;
@@ -106,34 +108,71 @@ class ShodanPreviewManager {
       clearTimeout(this.drainTimer);
       this.drainTimer = null;
     }
-    if (this.activeCount >= this.maxConcurrent || this.queue.length === 0) {
+    if (this.queue.length === 0) {
       return;
     }
 
-    const nextJob = this.queue[0];
     const now = Date.now();
+    // Run up to maxLocalConcurrent SQLite DB previews in parallel, while strictly pacing external Shodan calls
+    while (this.queue.length > 0) {
+      const localSlotAvail = this.activeLocalCount < this.maxLocalConcurrent;
+      const extSlotAvail = this.activeExternalCount < this.maxExternalConcurrent;
 
-    if (!nextJob.priority && !nextJob.isLocalDb) {
-      if (now < this.bgPauseUntil) {
-        this.drainTimer = setTimeout(() => this._drainQueue(), Math.min(2000, this.bgPauseUntil - now));
+      let jobIdx = -1;
+      let blockedWaitMs = 0;
+
+      for (let i = 0; i < this.queue.length; i++) {
+        const j = this.queue[i];
+        if (j.isLocalDb) {
+          if (localSlotAvail) {
+            jobIdx = i;
+            break;
+          }
+          continue;
+        }
+        if (!extSlotAvail) continue;
+        if (!j.priority) {
+          if (now < this.bgPauseUntil) {
+            const w = Math.min(2000, this.bgPauseUntil - now);
+            if (!blockedWaitMs || w < blockedWaitMs) blockedWaitMs = w;
+            continue;
+          }
+          const elapsed = now - this.lastNetworkAt;
+          if (elapsed < this.bgGapMs) {
+            const w = this.bgGapMs - elapsed;
+            if (!blockedWaitMs || w < blockedWaitMs) blockedWaitMs = w;
+            continue;
+          }
+        }
+        jobIdx = i;
+        break;
+      }
+
+      if (jobIdx === -1) {
+        if (blockedWaitMs > 0 && !this.drainTimer) {
+          this.drainTimer = setTimeout(() => this._drainQueue(), blockedWaitMs);
+        }
         return;
       }
-      const elapsed = now - this.lastNetworkAt;
-      if (elapsed < this.bgGapMs) {
-        this.drainTimer = setTimeout(() => this._drainQueue(), this.bgGapMs - elapsed);
-        return;
+
+      const [job] = this.queue.splice(jobIdx, 1);
+      if (job.isLocalDb) {
+        this.activeLocalCount++;
+      } else {
+        this.activeExternalCount++;
       }
+      this._executeFetch(job.feed, job.key, job.priority, 0, job.isLocalDb)
+        .then(job.resolve)
+        .catch(() => job.resolve({ status: 'none', url: null }))
+        .finally(() => {
+          if (job.isLocalDb) {
+            this.activeLocalCount = Math.max(0, this.activeLocalCount - 1);
+          } else {
+            this.activeExternalCount = Math.max(0, this.activeExternalCount - 1);
+          }
+          this._drainQueue();
+        });
     }
-
-    const job = this.queue.shift();
-    this.activeCount++;
-    this._executeFetch(job.feed, job.key, job.priority, 0, job.isLocalDb)
-      .then(job.resolve)
-      .catch(() => job.resolve({ status: 'none', url: null }))
-      .finally(() => {
-        this.activeCount--;
-        this._drainQueue();
-      });
   }
 
   async _executeFetch(feed, key, priority = false, attempt = 0, isLocalDb = false) {

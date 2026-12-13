@@ -11,6 +11,9 @@ class WorldMap {
     this.hoverTooltip = null;
     this.hoverTimer = null;
     this.hoveredFeedId = null;
+    this.currentBounds = [];
+    this.renderedLocationCount = 0;
+    this.totalExpectedCount = 0;
     this.init();
   }
 
@@ -197,107 +200,117 @@ class WorldMap {
     }
   }
 
-  renderMarkers(feeds) {
-    if (!this.markersGroup) return;
-    this.hideHoverTooltip();
-    this.markersGroup.clearLayers();
+  _buildMarker(feed) {
+    const marker = L.marker([feed.latitude, feed.longitude], {
+      icon: this.createMarkerIcon(feed.risk_level)
+    });
 
-    const bounds = [];
-    const counter = document.getElementById('map-counter');
-    const newMarkers = [];
+    // Lazy popup generated on demand
+    marker.bindPopup(() => this.createPopupContent(feed));
 
-    feeds.forEach(feed => {
-      if (feed.latitude && feed.longitude) {
-        const lat = feed.latitude;
-        const lng = feed.longitude;
-        bounds.push([lat, lng]);
+    marker.on('mouseover', () => {
+      this.handleMarkerHoverStart(marker, feed);
+    });
 
-        const marker = L.marker([lat, lng], {
-          icon: this.createMarkerIcon(feed.risk_level)
-        });
+    marker.on('mouseout', () => {
+      this.handleMarkerHoverEnd(feed);
+    });
 
-        // Lazy popup generated on demand
-        marker.bindPopup(() => this.createPopupContent(feed));
-
-        marker.on('mouseover', () => {
-          this.handleMarkerHoverStart(marker, feed);
-        });
-
-        marker.on('mouseout', () => {
-          this.handleMarkerHoverEnd(feed);
-        });
-
-        marker.on('popupopen', async (ev) => {
-          this.hideHoverTooltip();
-          const popupEl = ev?.popup?.getElement?.();
-          const btn = popupEl
-            ? popupEl.querySelector(`#popup-play-${CSS.escape(feed.id)}`)
-            : document.getElementById(`popup-play-${feed.id}`);
-          if (btn) {
-            btn.addEventListener('click', () => {
-              if (this.onSelectFeedCallback) {
-                this.onSelectFeedCallback(feed);
-              }
-            });
-          }
-
-          const previewBox = popupEl?.querySelector('[data-preview-box]');
-          if (previewBox && window.shodanPreview) {
-            const res = await window.shodanPreview.loadPreview(feed, { priority: true });
-            if (!popupEl.isConnected) return;
-            const isUnavailable = feed.availability_status === 'unavailable';
-            previewBox.classList.toggle('is-unavailable', isUnavailable);
-            if (res.status === 'ok' && res.url) {
-              const img = document.createElement('img');
-              img.className = 'map-popup-preview-img';
-              img.src = res.url;
-              img.alt = feed.product || 'Shodan Preview';
-              previewBox.innerHTML = '';
-              previewBox.appendChild(img);
-              const badge = document.createElement('span');
-              badge.className = 'map-preview-badge';
-              badge.textContent = 'SHODAN';
-              previewBox.appendChild(badge);
-            } else {
-              const emptyMsg = res.status === 'tor_offline'
-                ? 'Tor proxy offline'
-                : (res.status === 'blocked'
-                  ? 'Shodan blocked server IP (403)'
-                  : (res.status === 'rate_limited' ? 'Shodan rate limit (retry shortly)' : 'No Shodan screenshot cached'));
-              previewBox.innerHTML = `<span class="map-popup-preview-msg">${emptyMsg}</span>`;
-              previewBox.classList.add('is-empty');
-            }
-            if (isUnavailable) {
-              const unavailBadge = document.createElement('span');
-              unavailBadge.className = 'map-unavailable-badge';
-              unavailBadge.textContent = 'CAM UNAVAILABLE';
-              previewBox.appendChild(unavailBadge);
-            }
-          }
-        });
-
-        marker.on('click', () => {
-          this.hideHoverTooltip();
-          if (this.onSelectFeedCallback && window.innerWidth > 900) {
+    marker.on('popupopen', async (ev) => {
+      this.hideHoverTooltip();
+      const popupEl = ev?.popup?.getElement?.();
+      const btn = popupEl
+        ? popupEl.querySelector(`#popup-play-${CSS.escape(feed.id)}`)
+        : document.getElementById(`popup-play-${feed.id}`);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          if (this.onSelectFeedCallback) {
             this.onSelectFeedCallback(feed);
           }
         });
+      }
 
-        newMarkers.push(marker);
+      const previewBox = popupEl?.querySelector('[data-preview-box]');
+      if (previewBox && window.shodanPreview) {
+        const res = await window.shodanPreview.loadPreview(feed, { priority: true });
+        if (!popupEl.isConnected) return;
+        const isUnavailable = feed.availability_status === 'unavailable';
+        previewBox.classList.toggle('is-unavailable', isUnavailable);
+        if (res.status === 'ok' && res.url) {
+          const img = document.createElement('img');
+          img.className = 'map-popup-preview-img';
+          img.src = res.url;
+          img.alt = feed.product || 'Shodan Preview';
+          previewBox.innerHTML = '';
+          previewBox.appendChild(img);
+          const badge = document.createElement('span');
+          badge.className = 'map-preview-badge';
+          badge.textContent = 'SHODAN';
+          previewBox.appendChild(badge);
+        } else {
+          const emptyMsg = res.status === 'tor_offline'
+            ? 'Tor proxy offline'
+            : (res.status === 'blocked'
+              ? 'Shodan blocked server IP (403)'
+              : (res.status === 'rate_limited' ? 'Shodan rate limit (retry shortly)' : 'No Shodan screenshot cached'));
+          previewBox.innerHTML = `<span class="map-popup-preview-msg">${emptyMsg}</span>`;
+          previewBox.classList.add('is-empty');
+        }
+        if (isUnavailable) {
+          const unavailBadge = document.createElement('span');
+          unavailBadge.className = 'map-unavailable-badge';
+          unavailBadge.textContent = 'CAM UNAVAILABLE';
+          previewBox.appendChild(unavailBadge);
+        }
       }
     });
 
-    // High performance bulk clustering of all points
+    marker.on('click', () => {
+      this.hideHoverTooltip();
+      if (this.onSelectFeedCallback && window.innerWidth > 900) {
+        this.onSelectFeedCallback(feed);
+      }
+    });
+
+    return marker;
+  }
+
+  renderMarkers(feeds, totalExpected = null) {
+    if (!this.markersGroup) return;
+    this.hideHoverTooltip();
+    this.markersGroup.clearLayers();
+    this.currentBounds = [];
+    this.renderedLocationCount = 0;
+    this.totalExpectedCount = 0;
+    this.appendMarkers(feeds, totalExpected);
+  }
+
+  appendMarkers(feeds, totalExpected = null) {
+    if (!this.markersGroup) return;
+    const list = Array.isArray(feeds) ? feeds : [];
+    const newMarkers = [];
+
+    list.forEach(feed => {
+      if (feed.latitude && feed.longitude) {
+        this.currentBounds.push([feed.latitude, feed.longitude]);
+        newMarkers.push(this._buildMarker(feed));
+      }
+    });
+
     if (newMarkers.length > 0) {
       this.markersGroup.addLayers(newMarkers);
+      this.renderedLocationCount += newMarkers.length;
     }
 
+    if (totalExpected !== null && totalExpected !== undefined) {
+      this.totalExpectedCount = Math.max(this.renderedLocationCount, Number(totalExpected) || 0);
+    } else {
+      this.totalExpectedCount = Math.max(this.totalExpectedCount, this.renderedLocationCount, list.length);
+    }
+
+    const counter = document.getElementById('map-counter');
     if (counter) {
-      counter.textContent = `Showing ${newMarkers.length.toLocaleString()} of ${feeds.length.toLocaleString()} locations`;
-    }
-
-    if (bounds.length > 0 && this.map) {
-      this.currentBounds = bounds;
+      counter.textContent = `Showing ${this.renderedLocationCount.toLocaleString()} of ${this.totalExpectedCount.toLocaleString()} locations`;
     }
   }
 

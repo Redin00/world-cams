@@ -1504,6 +1504,28 @@ async def test_full_pipeline():
         assert seen_vals == sorted(seen_vals, reverse=True), f"Feeds not sorted newest-first: {seen_vals[:5]}"
         print("    -> Hipcam profile, RTSP 200 validation, and newest-first ordering verified")
 
+        # 21. Verify progressive chunked loading, compact payload, and GZip compression
+        print("[*] Testing progressive feed chunking, compact mode, and GZip...")
+        prog_r1 = await client.get("/api/feeds?limit=60&offset=0&progressive=true")
+        assert prog_r1.status_code == 200
+        j_r1 = prog_r1.json()
+        assert len(j_r1["items"]) == min(60, j_r1["total"]), f"Expected exact 60 items, got {len(j_r1['items'])}"
+        assert j_r1["items"][0].get("_compact") is None
+
+        prog_r2 = await client.get("/api/feeds?limit=50&offset=60&progressive=true&compact=true", headers={"Accept-Encoding": "gzip"})
+        assert prog_r2.status_code == 200
+        assert prog_r2.headers.get("content-encoding") == "gzip", f"Expected gzip, got {prog_r2.headers.get('content-encoding')}"
+        j_r2 = prog_r2.json()
+        assert len(j_r2["items"]) == min(50, max(0, j_r1["total"] - 60))
+        if j_r2["items"]:
+            assert j_r2["items"][0].get("_compact") is True
+            assert j_r2["items"][0].get("banner") is None
+            assert j_r2["items"][0].get("notes") is None
+            ids1 = {x["id"] for x in j_r1["items"]}
+            ids2 = {x["id"] for x in j_r2["items"]}
+            assert ids1.isdisjoint(ids2), "Expected progressive chunks to be disjoint"
+        print("    -> Progressive chunking, compact mode, and GZip verified")
+
     print("\n[✓] ALL TESTS PASSED SUCCESSFULLY!")
 
 if __name__ == "__main__":
