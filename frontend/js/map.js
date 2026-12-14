@@ -14,6 +14,10 @@ class WorldMap {
     this.currentBounds = [];
     this.renderedLocationCount = 0;
     this.totalExpectedCount = 0;
+    this._hasOpenPopup = false;
+    this._isSpiderfied = false;
+    this._isUserMoving = false;
+    this._pendingAppendChunks = [];
     this.init();
   }
 
@@ -46,6 +50,29 @@ class WorldMap {
       chunkDelay: 20
     });
     this.map.addLayer(this.markersGroup);
+
+    // Defer background chunk insertions while user is inspecting a popup, spiderfied cluster, or panning/zooming
+    this.map.on('popupopen', () => {
+      this._hasOpenPopup = true;
+    });
+    this.map.on('popupclose', () => {
+      this._hasOpenPopup = false;
+      this._flushPendingChunks();
+    });
+    this.markersGroup.on('spiderfied', () => {
+      this._isSpiderfied = true;
+    });
+    this.markersGroup.on('unspiderfied', () => {
+      this._isSpiderfied = false;
+      this._flushPendingChunks();
+    });
+    this.map.on('movestart zoomstart', () => {
+      this._isUserMoving = true;
+    });
+    this.map.on('moveend zoomend', () => {
+      this._isUserMoving = false;
+      this._flushPendingChunks();
+    });
 
     // Single reusable tooltip for Shodan screenshot hover previews (zero per-marker DOM overhead)
     this.hoverTooltip = L.tooltip({
@@ -282,12 +309,33 @@ class WorldMap {
     this.currentBounds = [];
     this.renderedLocationCount = 0;
     this.totalExpectedCount = 0;
+    this._pendingAppendChunks = [];
     this.appendMarkers(feeds, totalExpected);
+  }
+
+  _flushPendingChunks() {
+    if (this._hasOpenPopup || this._isSpiderfied || this._isUserMoving) {
+      return;
+    }
+    if (!this._pendingAppendChunks || this._pendingAppendChunks.length === 0) {
+      return;
+    }
+    const pending = this._pendingAppendChunks.splice(0);
+    for (const chunk of pending) {
+      this.appendMarkers(chunk.feeds, chunk.totalExpected);
+    }
   }
 
   appendMarkers(feeds, totalExpected = null) {
     if (!this.markersGroup) return;
     const list = Array.isArray(feeds) ? feeds : [];
+    if (this._hasOpenPopup || this._isSpiderfied || this._isUserMoving) {
+      this._pendingAppendChunks.push({ feeds: list, totalExpected });
+      if (totalExpected !== null && totalExpected !== undefined) {
+        this.totalExpectedCount = Math.max(this.renderedLocationCount, Number(totalExpected) || 0);
+      }
+      return;
+    }
     const newMarkers = [];
 
     list.forEach(feed => {
@@ -367,7 +415,7 @@ class WorldMap {
 
   invalidateSize() {
     setTimeout(() => {
-      this.map?.invalidateSize();
+      this.map?.invalidateSize({ pan: false, debounceMoveend: true });
     }, 200);
   }
 }

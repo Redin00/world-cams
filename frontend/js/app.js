@@ -129,6 +129,7 @@ class AppController {
     this.mobileQuickCamName = document.getElementById('mobile-quick-cam-name');
     this.mobileLiveIndicator = document.getElementById('mobile-live-indicator');
     this.currentMobileTab = 'feeds';
+    this.mobileReturnTab = 'feeds';
   }
 
   initEventListeners() {
@@ -419,22 +420,36 @@ class AppController {
       this.btnToggleFiltersMobile.classList.toggle('active', isOpen);
     });
 
-    // Mobile Player "Elenco Cam" Back Button
+    // Mobile Player contextual Back Button ("Back to map" or "Camera List")
     this.btnMobileBack?.addEventListener('click', () => {
-      this.switchMobileTab('feeds');
+      this.switchMobileTab(this.mobileReturnTab || 'feeds');
     });
 
     // Connect map select handler
     if (window.worldMap) {
       window.worldMap.setSelectHandler((feed) => {
-        this.selectFeed(feed);
+        this.selectFeed(feed, true, false, 'map');
       });
+    }
+  }
+
+  updateMobileBackButton(sourceTab = 'feeds') {
+    this.mobileReturnTab = sourceTab === 'map' ? 'map' : 'feeds';
+    if (!this.btnMobileBack) return;
+    const label = this.mobileReturnTab === 'map' ? 'Back to map' : 'Camera List';
+    this.btnMobileBack.innerHTML = `<i data-lucide="arrow-left"></i> ${label}`;
+    if (window.lucide?.createIcons) {
+      lucide.createIcons();
     }
   }
 
   async init() {
     this.switchMobileTab('feeds');
     this.setViewMode('triage');
+    if (localStorage.getItem('worldcams_hide_intro') !== '1') {
+      this.openModal('modal-intro');
+    }
+    lucide.createIcons();
     try {
       const csrfRes = await fetch('/api/security/csrf');
       if (csrfRes.ok) {
@@ -451,10 +466,6 @@ class AppController {
       this.loadFacets(),
       this.loadFeeds()
     ]);
-    if (localStorage.getItem('worldcams_hide_intro') !== '1') {
-      this.openModal('modal-intro');
-    }
-    lucide.createIcons();
   }
 
   setViewMode(mode) {
@@ -1786,7 +1797,7 @@ class AppController {
     }, delayMs);
   }
 
-  selectFeed(feed, autoSwitchMobile = true, fromRandom = false) {
+  selectFeed(feed, autoSwitchMobile = true, fromRandom = false, sourceTab = null) {
     this.cancelRandomAutoSkip();
     this.lastSelectionWasRandom = Boolean(fromRandom);
     if (!fromRandom) {
@@ -1794,6 +1805,11 @@ class AppController {
       this.randomSkippedIds.clear();
     }
     this.selectedFeed = feed;
+
+    if (autoSwitchMobile) {
+      const originTab = sourceTab || (this.currentMobileTab === 'map' ? 'map' : 'feeds');
+      this.updateMobileBackButton(originTab);
+    }
 
     // Ensure stream inspector output is shown in every layout (including Map & Grid views)
     if (autoSwitchMobile) {
@@ -1817,7 +1833,9 @@ class AppController {
       c.classList.toggle('active', isMatch);
       if (isMatch) activeCard = c;
     });
-    activeCard?.scrollIntoView({ block: 'nearest' });
+    if (this.currentMobileTab !== 'map') {
+      activeCard?.scrollIntoView({ block: 'nearest' });
+    }
 
     // Stream playback
     if (window.streamPlayer) {
