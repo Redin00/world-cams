@@ -165,40 +165,9 @@ TOR_CONTROL_PASSWORD=
 
 ---
 
-## 🌐 VPS / Remote Deployment (Oracle Linux, AWS, Hetzner, etc.)
+## 🌐 VPS / Remote Deployment (Reverse Proxy / HTTPS)
 
-When accessing WorldCams from an external device or different internet connection:
-
-### 1. Firewall & Cloud Security Group Ports
-Ensure the following ports are open in both your **VPS Cloud Security List / Security Group** and local firewall:
-
-| Port | Protocol | Purpose |
-|------|----------|---------|
-| `8000` | TCP | FastAPI Web UI, API, MJPEG & Web Proxy Gateway |
-| `8889` | TCP | MediaMTX WebRTC (WHEP) Player Frame |
-| `8888` | TCP | MediaMTX HLS Stream Fallback |
-| `8189` | UDP / TCP | MediaMTX WebRTC Media Track Transmission |
-
-On **Oracle Linux / RHEL / CentOS (`firewalld`)**:
-```bash
-sudo firewall-cmd --permanent --add-port=8000/tcp --add-port=8889/tcp --add-port=8888/tcp --add-port=8189/udp --add-port=8189/tcp
-sudo firewall-cmd --reload
-```
-
-On **Ubuntu / Debian (`ufw`)**:
-```bash
-sudo ufw allow 8000/tcp
-sudo ufw allow 8889/tcp
-sudo ufw allow 8888/tcp
-sudo ufw allow 8189/udp
-sudo ufw allow 8189/tcp
-```
-
-> [!NOTE]
-> On Oracle Cloud, AWS, or GCP, remember to also add matching **Ingress Rules** in the Cloud Web Console (VCN Security List / Security Group).
-
-### 2. Reverse Proxy Setup (Nginx / HTTPS)
-FastAPI proxies both HLS (`/api/hls/...`) and WebRTC WHEP (`/api/whep/...`) over the same origin, so **only a single `location /` block is required** in Nginx—no extra `/hls/` or `/webrtc/` blocks, no extra `.env` URL overrides, and no port `8888`/`8889`/`8189` exposure needed:
+FastAPI proxies both HLS (`/api/hls/...`) and WebRTC WHEP (`/api/whep/...`) over the same origin, so **only a single `location /` block is required** in Nginx with default `.env` settings (`MEDIAMTX_PLAYBACK_MODE=auto`, `MEDIAMTX_HLS_URL=http://localhost:8888`, `MEDIAMTX_WHEP_URL=http://localhost:8889`):
 
 ```nginx
 location / {
@@ -209,10 +178,11 @@ location / {
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_buffering off;  # Required for live MJPEG & HLS streaming
+    proxy_buffering off;       # Required for live MJPEG & HLS streaming
+    proxy_read_timeout 120s;   # Prevents 504 timeouts during Tor RTSP probing
 }
 ```
-*(Note: With `MEDIAMTX_PLAYBACK_MODE=auto`, HTTPS requests automatically use same-origin Low-Latency HLS over standard HTTPS port `443`—compatible with Cloudflare and Tor—while local HTTP uses low-latency WebRTC with automatic 3.5s fallback to HLS if UDP/TCP `8189` is blocked.)*
+*(Note: With `MEDIAMTX_PLAYBACK_MODE=auto`, HTTPS requests automatically use same-origin Low-Latency HLS over port `443`—compatible with Cloudflare and Tor—while local HTTP uses low-latency WebRTC with automatic fallback to HLS.)*
 
 
 ---
