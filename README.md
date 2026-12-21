@@ -61,6 +61,32 @@ The Windows launcher automatically:
 
 ---
 
+### 🐳 Docker / Docker Compose
+
+The easiest cross-platform setup (includes Python, **MediaMTX**, **ffmpeg**, and optional **Tor** in one container):
+
+```bash
+# Optional: create .env to configure SHODAN_API_KEY, ADMIN_TOKEN, APP_PORT, etc.
+cp .env.example .env
+
+# Build and start in the background
+docker compose up -d --build
+
+# View logs / stop cleanly
+docker compose logs -f
+docker compose down
+```
+
+- Persists changes directly to `./world_cams.db` on the host (to use `world_cams_large.db`, swap the bind mount line in `docker-compose.yml`).
+- Only port `8000` (or custom `APP_PORT`) is published by default since HLS (`/api/hls/...`) and WebRTC WHEP (`/api/whep/...`) are proxied over the same origin.
+- Standalone build & run (uses the baked-in `world_cams.db`):
+  ```bash
+  docker build -t worldcams .
+  docker run -d --name worldcams -p 8000:8000 worldcams
+  ```
+
+---
+
 Once started, open your browser to:
 👉 **`http://localhost:8000`** *(or your chosen custom port)*
 

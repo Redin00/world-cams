@@ -1,0 +1,45 @@
+services:
+  worldcams:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: worldcams:latest
+    container_name: worldcams
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      # Main Web UI, API, same-origin HLS (/api/hls/), WebRTC WHEP (/api/whep/) & media proxies
+      - "${APP_PORT:-8000}:${APP_PORT:-8000}"
+      # Optional: uncomment only if you need direct non-proxied WebRTC/HLS/RTSP access
+      # - "8888:8888"      # MediaMTX HLS
+      # - "8889:8889"      # MediaMTX WebRTC WHEP
+      # - "8189:8189/udp"  # MediaMTX WebRTC ICE UDP
+      # - "8189:8189/tcp"  # MediaMTX WebRTC ICE TCP
+      # - "8554:8554"      # MediaMTX RTSP
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "${APP_PORT:-8000}"
+      DEBUG: "${DEBUG:-false}"
+      STREAM_DEBUG: "${STREAM_DEBUG:-false}"
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-worldcams-admin-2026}"
+      SHODAN_API_KEY: "${SHODAN_API_KEY:-}"
+      SHODAN_SESSION_COOKIE: "${SHODAN_SESSION_COOKIE:-}"
+      MEDIAMTX_PLAYBACK_MODE: "${MEDIAMTX_PLAYBACK_MODE:-auto}"
+      MEDIAMTX_HLS_TRANSCODE_AUDIO: "${MEDIAMTX_HLS_TRANSCODE_AUDIO:-true}"
+      MEDIAMTX_PUBLIC_HOST: "${MEDIAMTX_PUBLIC_HOST:-}"
+      DATABASE_URL: "sqlite+aiosqlite:////app/world_cams.db"
+      TOR_ENABLED: "${TOR_ENABLED:-false}"
+      TOR_AUTO_ROTATE: "${TOR_AUTO_ROTATE:-true}"
+      TOR_SOCKS_HOST: "${TOR_SOCKS_HOST:-127.0.0.1}"
+      TOR_SOCKS_PORT: "${TOR_SOCKS_PORT:-9050}"
+      TOR_CONTROL_PORT: "${TOR_CONTROL_PORT:-9051}"
+      TOR_CONTROL_PASSWORD: "${TOR_CONTROL_PASSWORD:-}"
+    volumes:
+      # Persist SQLite feeds, favorites, availability updates & cached previews on the host.
+      # Swap to ./world_cams_large.db:/app/world_cams.db to use the full preview database.
+      - ./world_cams.db:/app/world_cams.db
+      # Persist Tor runtime state when the optional in-app Tor proxy is enabled
+      - tor_data:/app/.tor_data
+
+volumes:
+  tor_data:

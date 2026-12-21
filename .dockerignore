@@ -1,0 +1,38 @@
+# Version control & editor metadata
+.git/
+.gitignore
+.DS_Store
+
+# Python virtual environments & caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Secrets, local env, TLS keys & Tor runtime data
+.env
+.env.*
+!.env.example
+*.crt
+*.key
+.tor_data/
+
+# Host-specific binaries & logs (MediaMTX is downloaded for the target image arch)
+bin/
+mediamtx.log
+
+# Large local databases & raw datasets (mount world_cams_large.db at runtime if needed)
+world_cams_large.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.jsonl
+
+# Windows-only helpers & tests
+run.bat
+scripts/*.ps1
+tests/
