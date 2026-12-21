@@ -12,6 +12,8 @@
 
 _(A 10,000 cams database scraped from shodan API is already present, feel free to delete it and make one yourself if you want)._
 
+> **Full Database (with embedded preview images):** A larger version of the database that also includes scraped preview `image_bytes` directly inside SQLite is available here: [Download Full DB (`ufile.io`)](https://ufile.io/chd23z80). Replace `world_cams.db` with the downloaded file to load previews locally without hitting Shodan.
+
 ---
 
 ## ⚡ Quickstart
