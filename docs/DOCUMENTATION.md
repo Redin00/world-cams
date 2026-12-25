@@ -192,9 +192,10 @@ Implemented primarily in [`backend/security.py`](../backend/security.py) and [`b
 Because FastAPI proxies HLS (`/api/hls/...`) and WebRTC WHEP (`/api/whep/...`) over the same origin, **only a single `location /` block is needed** in Nginx with default `.env` settings (`MEDIAMTX_PLAYBACK_MODE=auto`, `MEDIAMTX_HLS_URL=http://localhost:8888`, `MEDIAMTX_WHEP_URL=http://localhost:8889`):
 
 ```nginx
-# Optional edge-level rate limiting (placed in the http {} block)
+# Optional edge-level rate limiting: place this OUTSIDE server {} (inside http {} in
+# /etc/nginx/nginx.conf, or at the top of this site file BEFORE server {}).
+# Omit both this line and limit_req below if you only want FastAPI's built-in rate limiter.
 limit_req_zone $binary_remote_addr zone=wc_api:10m rate=15r/s;
-limit_req_zone $binary_remote_addr zone=wc_probe:10m rate=2r/s;
 
 server {
     # ... server_name & TLS config ...
