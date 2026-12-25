@@ -16,7 +16,7 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"/>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="/css/styles.css?v=8819">
+  <link rel="stylesheet" href="/css/styles.css?v=8822">
 
   <!-- Scripts -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -101,7 +101,7 @@
   <section class="toolbar">
     <div class="search-box">
       <i data-lucide="search" class="search-icon"></i>
-      <input type="text" id="filter-search" placeholder="Search IP, organization, product, city, or banner text...">
+      <input type="text" id="filter-search" placeholder="Search IP, org, product, city, context (space = AND)...">
       <button id="btn-clear-search" class="btn-clear" title="Clear search">&times;</button>
       <button type="button" id="btn-toggle-filters-mobile" class="btn-mobile-filter" title="Filters">
         <i data-lucide="sliders-horizontal"></i>
@@ -149,6 +149,14 @@
         </select>
       </div>
 
+      <!-- Visual Context Filter -->
+      <div class="select-wrapper">
+        <i data-lucide="eye" class="select-icon"></i>
+        <select id="filter-context" title="Filter cameras by AI-classified visual context">
+          <option value="">All Visual Contexts</option>
+        </select>
+      </div>
+
       <!-- Quick Favorites Filter Toggle (Admin Only) -->
       <button type="button" class="btn btn-outline" id="btn-filter-favorites" style="display: none;" title="Show only bookmarked / favorite cameras (Admin Only)">
         <i data-lucide="bookmark"></i> Favorites (<span id="fav-filter-count">0</span>)
@@ -181,6 +189,9 @@
     </div>
   </section>
 
+  <!-- Active Chained Filters Bar -->
+  <div class="active-filters-bar" id="active-filters-bar" style="display: none;"></div>
+
   <!-- ==========================================
        Main Application 3-Panel Workspace
        ========================================== -->
@@ -194,9 +205,6 @@
           <h4>DISCOVERED CAMERAS</h4>
         </div>
         <div style="display: flex; align-items: center; gap: 0.35rem;">
-          <button type="button" class="btn btn-outline btn-sm" id="btn-toggle-list-previews" title="Auto-load Shodan screenshot previews in the camera list" style="padding: 2px 7px; height: 23px; font-size: 0.68rem; display: flex; align-items: center; gap: 4px;">
-            <i data-lucide="image" style="width: 11px; height: 11px;"></i> Previews
-          </button>
           <button type="button" class="btn btn-outline btn-sm" id="btn-sidebar-random-cam" title="Jump to a random camera" style="padding: 2px 7px; height: 23px; font-size: 0.68rem; display: flex; align-items: center; gap: 4px;">
             <i data-lucide="shuffle" style="width: 11px; height: 11px;"></i> Random
           </button>
@@ -347,20 +355,16 @@
           <!-- Technical Metrics Bar -->
           <div class="stream-tech-bar">
             <div class="tech-item">
-              <span class="label">STREAM ENGINE</span>
-              <span class="value" id="tech-proto">MediaMTX (WebRTC/HLS)</span>
-            </div>
-            <div class="tech-item">
-              <span class="label">AUTH STATUS</span>
-              <span class="value text-warning" id="tech-auth">--</span>
+              <span class="label">LOCATION</span>
+              <span class="value" id="tech-location">--</span>
             </div>
             <div class="tech-item">
               <span class="label">EXPOSED PORT</span>
               <span class="value" id="tech-port">--</span>
             </div>
             <div class="tech-item">
-              <span class="label">LOCATION</span>
-              <span class="value" id="tech-location">--</span>
+              <span class="label">AUTH STATUS</span>
+              <span class="value text-warning" id="tech-auth">--</span>
             </div>
           </div>
         </div>
@@ -393,13 +397,17 @@
                   <span class="label">ASN</span>
                   <span class="val font-mono" id="audit-asn">--</span>
                 </div>
+                <div class="audit-item">
+                  <span class="label">Visual Context (AI)</span>
+                  <span class="val" id="audit-context">--</span>
+                </div>
+                <div class="audit-item">
+                  <span class="label">Stream Engine</span>
+                  <span class="val font-mono text-break" id="tech-proto">MediaMTX (WebRTC/HLS)</span>
+                </div>
                 <div class="audit-item col-span-2">
                   <span class="label">RTSP Source Path</span>
                   <span class="val font-mono text-break" id="audit-rtsp">--</span>
-                </div>
-                <div class="audit-item col-span-2">
-                  <span class="label">MediaMTX Path</span>
-                  <span class="val font-mono" id="audit-path">--</span>
                 </div>
               </div>
               <div class="audit-notes" id="audit-notes-box">
@@ -497,6 +505,14 @@
             <span class="checkmark"></span>
             Auto-import discovered feeds into SQLite Database
           </label>
+        </div>
+        <div class="form-group">
+          <label class="checkbox-container" id="shodan-extract-previews-label" title="Extract camera screenshot image bytes during scan and store them in SQLite (camera_previews)">
+            <input type="checkbox" id="shodan-extract-previews">
+            <span class="checkmark"></span>
+            Extract &amp; save screenshot image bytes into SQLite Database
+          </label>
+          <small class="form-hint" id="shodan-extract-previews-hint">When checked, Paid Shodan API extracts embedded screenshots (<code>opts.screenshot</code>) and Live Scraper captures live HTTP/MJPEG frames or Shodan previews into the DB.</small>
         </div>
 
         <div id="shodan-status-msg" class="alert-box" style="display: none;"></div>
@@ -711,9 +727,8 @@
       <img id="feed-hover-preview-img" alt="Shodan Screenshot Preview" style="display: none;">
       <div id="feed-hover-preview-state" class="hover-preview-state">
         <div class="overlay-spinner"></div>
-        <span>Loading Shodan preview...</span>
+        <span>Loading preview...</span>
       </div>
-      <span class="preview-source-pill">SHODAN SCREENSHOT</span>
       <span class="hover-unavailable-badge" id="feed-hover-unavailable-badge" style="display: none;">CAM UNAVAILABLE</span>
     </div>
     <div class="hover-preview-meta">
@@ -746,10 +761,10 @@
   </nav>
 
   <!-- Application Logic Modules (Cache-busting version) -->
-  <script src="/js/player.js?v=8824"></script>
+  <script src="/js/player.js?v=8825"></script>
   <script src="/js/preview.js?v=8805"></script>
   <script src="/js/map.js?v=8809"></script>
   <script src="/js/education.js?v=8800"></script>
-  <script src="/js/app.js?v=8827"></script>
+  <script src="/js/app.js?v=8830"></script>
 </body>
 </html>

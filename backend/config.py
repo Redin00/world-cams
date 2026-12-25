@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     SAMPLE_DATA_PATH: str = str(BASE_DIR / "data" / "sample_feeds.json")
     STATIC_DIR: str = str(BASE_DIR / "frontend")
 
+    # Optional Zero-Shot Visual Context Classifier (SigLIP 2 / CLIP)
+    VISUAL_CLASSIFIER_MODEL: str = "google/siglip2-base-patch16-224"
+    VISUAL_CLASSIFIER_DEVICE: str = "auto"
+    VISUAL_CLASSIFIER_MIN_SCORE: float = 0.045
+
     # Tor Anonymizer Proxy Settings (Disabled by default; selectable at runtime)
     TOR_ENABLED: bool = False
     TOR_AUTO_ROTATE: bool = True

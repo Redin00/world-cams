@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, StreamingResponse, Response, HTMLResponse, JSONResponse
 from starlette.middleware.gzip import GZipMiddleware, DEFAULT_EXCLUDED_CONTENT_TYPES
-from sqlalchemy import select, func, or_, and_, delete
+from sqlalchemy import select, func, or_, and_, delete, cast, String
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import settings, get_legacy_ssl_context
@@ -22,8 +22,10 @@ from backend.database import (
     get_db,
     init_db,
     CameraFeedModel,
+    CameraPreviewModel,
     get_stored_preview,
     upsert_stored_preview,
+    upsert_stored_previews_batch,
     get_stored_preview_endpoints,
     get_stored_preview_endpoints_for_ips,
     delete_stored_previews_for_endpoints,
@@ -58,6 +60,12 @@ from backend.services.shodan_service import shodan_service
 from backend.services.education_service import get_education_articles, get_checklist_items
 from backend.services.rtsp_resolver import rtsp_resolver
 from backend.services.tor_service import tor_service, TorSocksConnectError
+from backend.services.visual_classifier import (
+    VISUAL_CONTEXT_LABELS,
+    get_visual_context_label,
+    get_visual_context_catalog,
+    visual_classifier,
+)
 
 # Configure logging (keep third-party libraries at INFO/WARNING so aiosqlite/asyncio don't spam)
 logging.basicConfig(
@@ -153,6 +161,131 @@ async def get_csrf_token_endpoint(request: Request):
 # Camera Feeds Endpoints
 # ==========================================
 
+def _build_feed_conditions(
+    country: Optional[str] = None,
+    org: Optional[str] = None,
+    port: Optional[int] = None,
+    product: Optional[str] = None,
+    risk_level: Optional[str] = None,
+    auth_status: Optional[str] = None,
+    is_favorite: Optional[bool] = None,
+    visual_context: Optional[str] = None,
+    search: Optional[str] = None,
+    exclude_dim: Optional[str] = None,
+) -> List[Any]:
+    """Build SQLAlchemy WHERE conditions for chained filtering (and self-excluded facet counts)."""
+    conditions: List[Any] = []
+
+    if country and exclude_dim != "country":
+        safe_country = validate_safe_identifier(country, "country").upper()
+        conditions.append(CameraFeedModel.country_code == safe_country)
+    if org and exclude_dim != "org":
+        escape_sql_like(org, max_len=120)
+        org_exact = org.strip()[:120]
+        if org_exact.lower() == "unknown":
+            conditions.append(
+                or_(
+                    CameraFeedModel.org.is_(None),
+                    CameraFeedModel.org == "",
+                    CameraFeedModel.org == org_exact,
+                )
+            )
+        else:
+            conditions.append(CameraFeedModel.org == org_exact)
+    if port and exclude_dim != "port":
+        conditions.append(CameraFeedModel.port == port)
+    if product and exclude_dim != "product":
+        escape_sql_like(product, max_len=120)
+        prod_exact = product.strip()[:120]
+        if prod_exact.lower() == "generic rtsp":
+            conditions.append(
+                or_(
+                    CameraFeedModel.product.is_(None),
+                    CameraFeedModel.product == "",
+                    CameraFeedModel.product == prod_exact,
+                )
+            )
+        else:
+            conditions.append(CameraFeedModel.product == prod_exact)
+    if risk_level and exclude_dim != "risk_level":
+        safe_risk = validate_safe_identifier(risk_level, "risk_level").lower()
+        conditions.append(CameraFeedModel.risk_level == safe_risk)
+    if auth_status and exclude_dim != "auth_status":
+        safe_auth = validate_safe_identifier(auth_status, "auth_status").lower()
+        conditions.append(CameraFeedModel.auth_status == safe_auth)
+    if is_favorite is not None and exclude_dim != "is_favorite":
+        conditions.append(CameraFeedModel.is_favorite == is_favorite)
+    if visual_context and exclude_dim != "visual_context":
+        safe_ctx = validate_safe_identifier(visual_context, "visual_context").lower()
+        if safe_ctx == "unclassified":
+            conditions.append(CameraFeedModel.visual_context.is_(None))
+        else:
+            conditions.append(CameraFeedModel.visual_context == safe_ctx)
+
+    if search and exclude_dim != "search":
+        # Validate full query first to preserve multi-word SQLi/XSS WAF detection
+        escape_sql_like(search, max_len=120)
+        tokens = [t for t in search.strip()[:120].split() if t][:6]
+        for tok in tokens:
+            safe_tok = escape_sql_like(tok, max_len=120)
+            tok_lower = tok.lower()
+
+            # Match human-readable visual context labels (e.g. "home" -> residential_interior)
+            matched_ctx_slugs = []
+            for slug, label in VISUAL_CONTEXT_LABELS.items():
+                label_words = re.split(r"[^a-z0-9]+", label.lower())
+                slug_words = slug.lower().split("_")
+                if len(tok_lower) <= 2:
+                    if tok_lower in label_words or tok_lower in slug_words:
+                        matched_ctx_slugs.append(slug)
+                else:
+                    if tok_lower in label.lower() or tok_lower in slug.lower():
+                        matched_ctx_slugs.append(slug)
+
+            # 2-letter alphabetic tokens (e.g. "IT", "US", "DE", "ir", "ui", "VB"):
+            # match exact country code / product / org / context keyword instead of banner substrings
+            if len(tok) == 2 and tok.isalpha():
+                tok_clauses = [
+                    CameraFeedModel.country_code == tok.upper(),
+                    func.lower(CameraFeedModel.product) == tok_lower,
+                    func.lower(CameraFeedModel.org) == tok_lower,
+                ]
+                if matched_ctx_slugs:
+                    tok_clauses.append(CameraFeedModel.visual_context.in_(matched_ctx_slugs))
+                conditions.append(or_(*tok_clauses))
+            # Pure integer tokens (e.g. "80", "554", "8080"):
+            # match exact port or exact IP octet instead of port/banner substrings (8080, 1080p)
+            elif tok.isdigit():
+                port_num = int(tok)
+                tok_clauses = [
+                    CameraFeedModel.ip == tok,
+                    CameraFeedModel.ip.like(f"{safe_tok}.%", escape="\\"),
+                    CameraFeedModel.ip.like(f"%.{safe_tok}.%", escape="\\"),
+                    CameraFeedModel.ip.like(f"%.{safe_tok}", escape="\\"),
+                ]
+                if 1 <= port_num <= 65535:
+                    tok_clauses.append(CameraFeedModel.port == port_num)
+                conditions.append(or_(*tok_clauses))
+            else:
+                tok_clauses = [
+                    CameraFeedModel.ip.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.country_code.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.city.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.country_name.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.org.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.product.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.banner.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.notes.ilike(f"%{safe_tok}%", escape="\\"),
+                    CameraFeedModel.visual_context.ilike(f"%{safe_tok}%", escape="\\"),
+                    cast(CameraFeedModel.port, String).ilike(f"%{safe_tok}%", escape="\\"),
+                ]
+                if matched_ctx_slugs:
+                    tok_clauses.append(CameraFeedModel.visual_context.in_(matched_ctx_slugs))
+                conditions.append(or_(*tok_clauses))
+
+    return conditions
+
+
 @app.get("/api/feeds", response_model=Dict[str, Any])
 async def list_feeds(
     request: Request,
@@ -164,6 +297,7 @@ async def list_feeds(
     auth_status: Optional[str] = Query(None, max_length=64, description="Auth status (unauthenticated, default_creds, etc.)"),
     search: Optional[str] = Query(None, max_length=120, description="Full-text search keyword"),
     is_favorite: Optional[bool] = Query(None, description="Filter favorites (Admin Only)"),
+    visual_context: Optional[str] = Query(None, max_length=64, description="Visual context category slug (or 'unclassified')"),
     limit: int = Query(50000, ge=1, le=100000),
     offset: int = Query(0, ge=0),
     progressive: bool = Query(False, description="Honor small exact limits for progressive chunked loading"),
@@ -181,40 +315,17 @@ async def list_feeds(
         limit = 50000
 
     query = select(CameraFeedModel)
-    conditions = []
-
-    if country:
-        safe_country = validate_safe_identifier(country, "country").upper()
-        conditions.append(CameraFeedModel.country_code == safe_country)
-    if org:
-        safe_org = escape_sql_like(org)
-        conditions.append(CameraFeedModel.org.ilike(f"%{safe_org}%", escape="\\"))
-    if port:
-        conditions.append(CameraFeedModel.port == port)
-    if product:
-        safe_product = escape_sql_like(product)
-        conditions.append(CameraFeedModel.product.ilike(f"%{safe_product}%", escape="\\"))
-    if risk_level:
-        safe_risk = validate_safe_identifier(risk_level, "risk_level").lower()
-        conditions.append(CameraFeedModel.risk_level == safe_risk)
-    if auth_status:
-        safe_auth = validate_safe_identifier(auth_status, "auth_status").lower()
-        conditions.append(CameraFeedModel.auth_status == safe_auth)
-    if is_favorite is not None:
-        conditions.append(CameraFeedModel.is_favorite == is_favorite)
-
-    if search:
-        safe_search = escape_sql_like(search)
-        search_filter = or_(
-            CameraFeedModel.ip.ilike(f"%{safe_search}%", escape="\\"),
-            CameraFeedModel.city.ilike(f"%{safe_search}%", escape="\\"),
-            CameraFeedModel.country_name.ilike(f"%{safe_search}%", escape="\\"),
-            CameraFeedModel.org.ilike(f"%{safe_search}%", escape="\\"),
-            CameraFeedModel.product.ilike(f"%{safe_search}%", escape="\\"),
-            CameraFeedModel.banner.ilike(f"%{safe_search}%", escape="\\"),
-            CameraFeedModel.notes.ilike(f"%{safe_search}%", escape="\\")
-        )
-        conditions.append(search_filter)
+    conditions = _build_feed_conditions(
+        country=country,
+        org=org,
+        port=port,
+        product=product,
+        risk_level=risk_level,
+        auth_status=auth_status,
+        is_favorite=is_favorite,
+        visual_context=visual_context,
+        search=search,
+    )
 
     if conditions:
         query = query.where(and_(*conditions))
@@ -262,13 +373,42 @@ async def list_feeds(
     }
 
 @app.get("/api/feeds/random")
-async def get_random_feed(x_admin_token: Optional[str] = Header(None), db: AsyncSession = Depends(get_db)):
-    """Return a single random camera feed from the entire database."""
-    query = select(CameraFeedModel).order_by(func.random()).limit(1)
+async def get_random_feed(
+    request: Request,
+    country: Optional[str] = Query(None, max_length=8),
+    org: Optional[str] = Query(None, max_length=120),
+    port: Optional[int] = Query(None, ge=1, le=65535),
+    product: Optional[str] = Query(None, max_length=120),
+    risk_level: Optional[str] = Query(None, max_length=32),
+    auth_status: Optional[str] = Query(None, max_length=64),
+    search: Optional[str] = Query(None, max_length=120),
+    is_favorite: Optional[bool] = Query(None),
+    visual_context: Optional[str] = Query(None, max_length=64),
+    x_admin_token: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return a single random camera feed matching the active filter chain (or entire DB)."""
+    if is_favorite is not None:
+        check_admin_token(x_admin_token, request)
+    conditions = _build_feed_conditions(
+        country=country,
+        org=org,
+        port=port,
+        product=product,
+        risk_level=risk_level,
+        auth_status=auth_status,
+        is_favorite=is_favorite,
+        visual_context=visual_context,
+        search=search,
+    )
+    query = select(CameraFeedModel)
+    if conditions:
+        query = query.where(and_(*conditions))
+    query = query.order_by(func.random()).limit(1)
     res = await db.execute(query)
     record = res.scalar_one_or_none()
     if not record:
-        raise HTTPException(status_code=404, detail="No camera feeds available in database")
+        raise HTTPException(status_code=404, detail="No camera feeds available matching active filters")
     d = record.to_dict()
     d["has_preview"] = (await get_stored_preview(db, record.ip, int(record.port or 0))) is not None
     if not verify_admin_token_constant_time(x_admin_token):
@@ -425,60 +565,137 @@ async def batch_delete_feeds(
 # ==========================================
 
 @app.get("/api/facets", response_model=FacetSummary)
-async def get_facets(x_admin_token: Optional[str] = Header(None), db: AsyncSession = Depends(get_db)):
-    """Return aggregated facet statistics for dynamic filters."""
+async def get_facets(
+    request: Request,
+    country: Optional[str] = Query(None, max_length=8),
+    org: Optional[str] = Query(None, max_length=120),
+    port: Optional[int] = Query(None, ge=1, le=65535),
+    product: Optional[str] = Query(None, max_length=120),
+    risk_level: Optional[str] = Query(None, max_length=32),
+    auth_status: Optional[str] = Query(None, max_length=64),
+    search: Optional[str] = Query(None, max_length=120),
+    is_favorite: Optional[bool] = Query(None),
+    visual_context: Optional[str] = Query(None, max_length=64),
+    x_admin_token: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return dynamic cascading facet statistics scoped to active chained filters."""
+    if is_favorite is not None:
+        check_admin_token(x_admin_token, request)
     is_admin = verify_admin_token_constant_time(x_admin_token)
-    # Country facets
-    c_query = select(CameraFeedModel.country_name, CameraFeedModel.country_code, func.count(CameraFeedModel.id))\
-        .group_by(CameraFeedModel.country_name, CameraFeedModel.country_code)\
-        .order_by(func.count(CameraFeedModel.id).desc()).limit(30)
+
+    def _conds(exclude_dim: Optional[str] = None) -> List[Any]:
+        return _build_feed_conditions(
+            country=country,
+            org=org,
+            port=port,
+            product=product,
+            risk_level=risk_level,
+            auth_status=auth_status,
+            is_favorite=is_favorite,
+            visual_context=visual_context,
+            search=search,
+            exclude_dim=exclude_dim,
+        )
+
+    def _apply(stmt, conds: List[Any]):
+        return stmt.where(and_(*conds)) if conds else stmt
+
+    # Country facets (all filters except country; group strictly by country_code to prevent duplicates)
+    c_conds = _conds("country") + [
+        CameraFeedModel.country_code.isnot(None),
+        CameraFeedModel.country_code != "",
+    ]
+    c_query = (
+        select(
+            func.max(CameraFeedModel.country_name),
+            CameraFeedModel.country_code,
+            func.count(CameraFeedModel.id),
+        )
+        .where(and_(*c_conds))
+        .group_by(CameraFeedModel.country_code)
+        .order_by(func.count(CameraFeedModel.id).desc())
+        .limit(30)
+    )
     c_res = await db.execute(c_query)
     countries = [
-        FacetItem(name=r[0] or "Unknown", code=r[1], count=r[2])
+        FacetItem(name=r[0] or r[1] or "Unknown", code=r[1], count=r[2])
         for r in c_res.all()
+        if r[1]
     ]
 
-    # Org facets
-    o_query = select(CameraFeedModel.org, func.count(CameraFeedModel.id))\
-        .group_by(CameraFeedModel.org)\
-        .order_by(func.count(CameraFeedModel.id).desc()).limit(20)
+    # Org facets (all filters except org)
+    o_query = _apply(
+        select(CameraFeedModel.org, func.count(CameraFeedModel.id)),
+        _conds("org"),
+    ).group_by(CameraFeedModel.org)\
+     .order_by(func.count(CameraFeedModel.id).desc()).limit(20)
     o_res = await db.execute(o_query)
     orgs = [FacetItem(name=r[0] or "Unknown", count=r[1]) for r in o_res.all()]
 
-    # Port facets
-    p_query = select(CameraFeedModel.port, func.count(CameraFeedModel.id))\
-        .group_by(CameraFeedModel.port)\
-        .order_by(func.count(CameraFeedModel.id).desc()).limit(15)
+    # Port facets (all filters except port)
+    p_query = _apply(
+        select(CameraFeedModel.port, func.count(CameraFeedModel.id)),
+        _conds("port"),
+    ).group_by(CameraFeedModel.port)\
+     .order_by(func.count(CameraFeedModel.id).desc()).limit(15)
     p_res = await db.execute(p_query)
     ports = [FacetItem(name=str(r[0]), count=r[1]) for r in p_res.all()]
 
-    # Product facets
-    prod_query = select(CameraFeedModel.product, func.count(CameraFeedModel.id))\
-        .group_by(CameraFeedModel.product)\
-        .order_by(func.count(CameraFeedModel.id).desc()).limit(20)
+    # Product facets (all filters except product)
+    prod_query = _apply(
+        select(CameraFeedModel.product, func.count(CameraFeedModel.id)),
+        _conds("product"),
+    ).group_by(CameraFeedModel.product)\
+     .order_by(func.count(CameraFeedModel.id).desc()).limit(20)
     prod_res = await db.execute(prod_query)
     products = [FacetItem(name=r[0] or "Generic RTSP", count=r[1]) for r in prod_res.all()]
 
-    # Risk level facets
-    risk_query = select(CameraFeedModel.risk_level, func.count(CameraFeedModel.id))\
-        .group_by(CameraFeedModel.risk_level)\
-        .order_by(func.count(CameraFeedModel.id).desc())
+    # Risk level facets (all filters except risk_level)
+    risk_query = _apply(
+        select(CameraFeedModel.risk_level, func.count(CameraFeedModel.id)),
+        _conds("risk_level"),
+    ).group_by(CameraFeedModel.risk_level)\
+     .order_by(func.count(CameraFeedModel.id).desc())
     risk_res = await db.execute(risk_query)
     risks = [FacetItem(name=r[0] or "unknown", count=r[1]) for r in risk_res.all()]
 
-    # Total, unauthenticated, and favorites count
-    total_res = await db.execute(select(func.count(CameraFeedModel.id)))
+    # Visual context facets (all filters except visual_context, including accurate unclassified count)
+    vc_base_conds = _conds("visual_context")
+    vc_conds = vc_base_conds + [CameraFeedModel.visual_context.isnot(None)]
+    vc_query = (
+        select(CameraFeedModel.visual_context, func.count(CameraFeedModel.id))
+        .where(and_(*vc_conds))
+        .group_by(CameraFeedModel.visual_context)
+        .order_by(func.count(CameraFeedModel.id).desc())
+    )
+    vc_res = await db.execute(vc_query)
+    visual_contexts = [
+        FacetItem(name=get_visual_context_label(r[0]), code=r[0], count=r[1])
+        for r in vc_res.all()
+        if r[0]
+    ]
+    unclass_conds = vc_base_conds + [CameraFeedModel.visual_context.is_(None)]
+    unclass_count = (
+        await db.execute(select(func.count(CameraFeedModel.id)).where(and_(*unclass_conds)))
+    ).scalar() or 0
+    if unclass_count > 0:
+        visual_contexts.append(
+            FacetItem(name="Unclassified", code="unclassified", count=unclass_count)
+        )
+
+    # Totals scoped to ALL active chained filters
+    all_conds = _conds(None)
+    total_res = await db.execute(_apply(select(func.count(CameraFeedModel.id)), all_conds))
     total = total_res.scalar() or 0
 
-    unauth_res = await db.execute(
-        select(func.count(CameraFeedModel.id)).where(CameraFeedModel.auth_status == "unauthenticated")
-    )
+    unauth_conds = all_conds + [CameraFeedModel.auth_status == "unauthenticated"]
+    unauth_res = await db.execute(select(func.count(CameraFeedModel.id)).where(and_(*unauth_conds)))
     unauth_count = unauth_res.scalar() or 0
 
     if is_admin:
-        fav_res = await db.execute(
-            select(func.count(CameraFeedModel.id)).where(CameraFeedModel.is_favorite == True)
-        )
+        fav_conds = all_conds + [CameraFeedModel.is_favorite == True]
+        fav_res = await db.execute(select(func.count(CameraFeedModel.id)).where(and_(*fav_conds)))
         fav_count = fav_res.scalar() or 0
     else:
         fav_count = 0
@@ -489,6 +706,7 @@ async def get_facets(x_admin_token: Optional[str] = Header(None), db: AsyncSessi
         ports=ports,
         products=products,
         risk_levels=risks,
+        visual_contexts=visual_contexts,
         total_cameras=total,
         unauthenticated_count=unauth_count,
         favorites_count=fav_count
@@ -2000,105 +2218,232 @@ async def search_shodan(
     """
     Search exposed camera directories & Shodan. (Admin Only)
     If import_to_db is True, newly discovered feeds are cached into SQLite.
+    If extract_previews is also True, extracted screenshot image bytes are stored in `camera_previews`.
     """
     check_admin_token(x_admin_token, request)
+    should_extract_previews = bool(payload.extract_previews and payload.import_to_db)
+    skip_preview_eps = await get_stored_preview_endpoints(db) if should_extract_previews else None
+
     results = await shodan_service.search(
         query=sanitize_text_field(payload.query, max_len=250),
         limit=max(1, min(payload.limit, 10000)),
-        mode=payload.mode
+        mode=payload.mode,
+        extract_previews=should_extract_previews,
+        skip_preview_endpoints=skip_preview_eps,
     )
 
+    preview_token = results.pop("_preview_token", None)
     imported_count = 0
-    if payload.import_to_db and "results" in results and results["results"]:
-        # Query all existing IDs, stream_paths, and (ip, port) pairs in 1 single fast query for O(1) lookup
-        existing_res = await db.execute(
-            select(CameraFeedModel.id, CameraFeedModel.stream_path, CameraFeedModel.ip, CameraFeedModel.port)
-        )
-        existing_ids = set()
-        existing_paths = set()
-        existing_endpoints = set()
-        for row_id, row_path, row_ip, row_port in existing_res.all():
-            if row_id:
-                existing_ids.add(row_id)
-            if row_path:
-                existing_paths.add(row_path)
-            if row_ip and row_port is not None:
-                existing_endpoints.add((row_ip, int(row_port)))
-
-        new_feeds = []
-        for item in results["results"]:
-            fid = sanitize_text_field(item.get("id", ""), max_len=64)
-            fip = sanitize_text_field(item.get("ip", ""), max_len=45)
-            fport = int(item.get("port", 554))
-            fpath = sanitize_text_field(item.get("stream_path", ""), max_len=128) or f"cam_{fip.replace('.', '_')}_{fport}"
-
-            if (
-                fid
-                and fip
-                and fid not in existing_ids
-                and fpath not in existing_paths
-                and (fip, fport) not in existing_endpoints
-            ):
-                existing_ids.add(fid)
-                existing_paths.add(fpath)
-                existing_endpoints.add((fip, fport))
-                feed = CameraFeedModel(
-                    id=fid,
-                    ip=fip,
-                    port=fport,
-                    country_code=sanitize_text_field(item.get("country_code", "XX"), max_len=8) or "XX",
-                    country_name=sanitize_text_field(item.get("country_name", "Unknown"), max_len=128) or "Unknown",
-                    city=sanitize_text_field(item.get("city"), max_len=128) if item.get("city") else None,
-                    latitude=float(item.get("latitude") or 0.0),
-                    longitude=float(item.get("longitude") or 0.0),
-                    org=sanitize_text_field(item.get("org", "Unknown"), max_len=255) or "Unknown",
-                    isp=sanitize_text_field(item.get("isp"), max_len=255) if item.get("isp") else None,
-                    asn=sanitize_text_field(item.get("asn"), max_len=64) if item.get("asn") else None,
-                    product=sanitize_text_field(item.get("product", "Generic RTSP IP Camera"), max_len=255) or "Generic RTSP IP Camera",
-                    rtsp_url=sanitize_text_field(item.get("rtsp_url", ""), max_len=500),
-                    stream_path=fpath,
-                    auth_status=sanitize_text_field(item.get("auth_status", "unauthenticated"), max_len=64) or "unauthenticated",
-                    risk_level=sanitize_text_field(item.get("risk_level", "high"), max_len=32) or "high",
-                    banner=item.get("banner", "")[:2000] if item.get("banner") else None,
-                    last_seen=sanitize_text_field(item.get("last_seen"), max_len=64) if item.get("last_seen") else None,
-                    tags_json=json.dumps([sanitize_text_field(str(t), max_len=40) for t in (item.get("tags") or [])[:15]]),
-                    screenshot_url=sanitize_text_field(item.get("screenshot_url"), max_len=500) if item.get("screenshot_url") else None,
-                    notes=sanitize_text_field(item.get("notes"), max_len=500) if item.get("notes") else None,
-                    is_favorite=False
-                )
-                new_feeds.append(feed)
-
-        # Batch insert in chunks of 1000 for rapid atomic commits
-        if new_feeds:
-            for i in range(0, len(new_feeds), 1000):
-                db.add_all(new_feeds[i:i + 1000])
-                await db.commit()
-            imported_count = len(new_feeds)
-            logger.info(f"Successfully batch-imported {imported_count} new feeds into database.")
-
-            pending_previews = shodan_service.pop_pending_import_previews(
-                [(nf.ip, int(nf.port)) for nf in new_feeds]
+    previews_saved_count = 0
+    try:
+        if payload.import_to_db and "results" in results and results["results"]:
+            # Query all existing IDs, stream_paths, and (ip, port) pairs in 1 single fast query for O(1) lookup
+            existing_res = await db.execute(
+                select(CameraFeedModel.id, CameraFeedModel.stream_path, CameraFeedModel.ip, CameraFeedModel.port)
             )
-            if pending_previews:
-                feed_id_by_ep = {(nf.ip, int(nf.port)): nf.id for nf in new_feeds}
-                for (p_ip, p_port), (p_bytes, p_ctype) in pending_previews.items():
-                    await upsert_stored_preview(
-                        db,
-                        ip=p_ip,
-                        port=p_port,
-                        image_bytes=p_bytes,
-                        content_type=p_ctype,
-                        source="shodan_api",
-                        feed_id=feed_id_by_ep.get((p_ip, p_port)),
+            existing_ids = set()
+            existing_paths = set()
+            existing_endpoints = set()
+            feed_id_by_ep = {}
+            for row_id, row_path, row_ip, row_port in existing_res.all():
+                if row_id:
+                    existing_ids.add(row_id)
+                if row_path:
+                    existing_paths.add(row_path)
+                if row_ip and row_port is not None:
+                    ep = (row_ip, int(row_port))
+                    existing_endpoints.add(ep)
+                    if row_id:
+                        feed_id_by_ep[ep] = row_id
+
+            new_feeds = []
+            discovered_eps = []
+            for item in results["results"]:
+                fid = sanitize_text_field(item.get("id", ""), max_len=64)
+                fip = sanitize_text_field(item.get("ip", ""), max_len=45)
+                fport = int(item.get("port", 554))
+                fpath = sanitize_text_field(item.get("stream_path", ""), max_len=128) or f"cam_{fip.replace('.', '_')}_{fport}"
+                if fip:
+                    discovered_eps.append((fip, fport))
+
+                if (
+                    fid
+                    and fip
+                    and fid not in existing_ids
+                    and fpath not in existing_paths
+                    and (fip, fport) not in existing_endpoints
+                ):
+                    existing_ids.add(fid)
+                    existing_paths.add(fpath)
+                    existing_endpoints.add((fip, fport))
+                    feed = CameraFeedModel(
+                        id=fid,
+                        ip=fip,
+                        port=fport,
+                        country_code=sanitize_text_field(item.get("country_code", "XX"), max_len=8) or "XX",
+                        country_name=sanitize_text_field(item.get("country_name", "Unknown"), max_len=128) or "Unknown",
+                        city=sanitize_text_field(item.get("city"), max_len=128) if item.get("city") else None,
+                        latitude=float(item.get("latitude") or 0.0),
+                        longitude=float(item.get("longitude") or 0.0),
+                        org=sanitize_text_field(item.get("org", "Unknown"), max_len=255) or "Unknown",
+                        isp=sanitize_text_field(item.get("isp"), max_len=255) if item.get("isp") else None,
+                        asn=sanitize_text_field(item.get("asn"), max_len=64) if item.get("asn") else None,
+                        product=sanitize_text_field(item.get("product", "Generic RTSP IP Camera"), max_len=255) or "Generic RTSP IP Camera",
+                        rtsp_url=sanitize_text_field(item.get("rtsp_url", ""), max_len=500),
+                        stream_path=fpath,
+                        auth_status=sanitize_text_field(item.get("auth_status", "unauthenticated"), max_len=64) or "unauthenticated",
+                        risk_level=sanitize_text_field(item.get("risk_level", "high"), max_len=32) or "high",
+                        banner=item.get("banner", "")[:2000] if item.get("banner") else None,
+                        last_seen=sanitize_text_field(item.get("last_seen"), max_len=64) if item.get("last_seen") else None,
+                        tags_json=json.dumps([sanitize_text_field(str(t), max_len=40) for t in (item.get("tags") or [])[:15]]),
+                        screenshot_url=sanitize_text_field(item.get("screenshot_url"), max_len=500) if item.get("screenshot_url") else None,
+                        notes=sanitize_text_field(item.get("notes"), max_len=500) if item.get("notes") else None,
+                        is_favorite=False
                     )
-                logger.info(f"Stored {len(pending_previews)} preview images in database during Shodan import.")
-        else:
-            shodan_service.pop_pending_import_previews()
-    else:
+                    new_feeds.append(feed)
+
+            # Batch insert in chunks of 1000 for rapid atomic commits
+            if new_feeds:
+                for i in range(0, len(new_feeds), 1000):
+                    db.add_all(new_feeds[i:i + 1000])
+                    await db.commit()
+                imported_count = len(new_feeds)
+                for nf in new_feeds:
+                    feed_id_by_ep[(nf.ip, int(nf.port))] = nf.id
+                logger.info(f"Successfully batch-imported {imported_count} new feeds into database.")
+
+            if should_extract_previews and discovered_eps:
+                token_previews = shodan_service.pop_import_previews_by_token(preview_token, discovered_eps)
+                legacy_previews = shodan_service.pop_pending_import_previews(discovered_eps)
+
+                batch_rows = []
+                for (p_ip, p_port), (p_bytes, p_ctype, p_source) in token_previews.items():
+                    batch_rows.append({
+                        "ip": p_ip,
+                        "port": p_port,
+                        "image_bytes": p_bytes,
+                        "content_type": p_ctype,
+                        "source": p_source,
+                        "feed_id": feed_id_by_ep.get((p_ip, p_port)),
+                    })
+                for (p_ip, p_port), (p_bytes, p_ctype) in legacy_previews.items():
+                    if (p_ip, p_port) not in token_previews:
+                        batch_rows.append({
+                            "ip": p_ip,
+                            "port": p_port,
+                            "image_bytes": p_bytes,
+                            "content_type": p_ctype,
+                            "source": "shodan_api" if payload.mode == "api" else "live_scraper",
+                            "feed_id": feed_id_by_ep.get((p_ip, p_port)),
+                        })
+
+                if batch_rows:
+                    previews_saved_count = await upsert_stored_previews_batch(db, batch_rows)
+                    logger.info(f"Stored {previews_saved_count} preview images in database during recon import.")
+    finally:
+        shodan_service.pop_import_previews_by_token(preview_token)
         shodan_service.pop_pending_import_previews()
 
     results["imported_to_db"] = imported_count
+    results["previews_saved"] = previews_saved_count
     return results
+
+# ==========================================
+# Visual Context Classification Endpoints
+# ==========================================
+
+@app.get("/api/visual-contexts")
+async def get_visual_contexts(db: AsyncSession = Depends(get_db)):
+    """Return predefined visual context catalog with live DB counts and ML availability."""
+    rows_res = await db.execute(
+        select(CameraFeedModel.visual_context, func.count(CameraFeedModel.id))
+        .group_by(CameraFeedModel.visual_context)
+    )
+    counts_by_slug: Dict[str, int] = {}
+    unclassified_count = 0
+    for slug, cnt in rows_res.all():
+        if slug is None:
+            unclassified_count = int(cnt or 0)
+        else:
+            counts_by_slug[str(slug)] = int(cnt or 0)
+
+    catalog = []
+    seen_slugs = set()
+    for item in get_visual_context_catalog():
+        cid = item["id"]
+        seen_slugs.add(cid)
+        catalog.append({
+            "id": cid,
+            "label": item["label"],
+            "count": counts_by_slug.get(cid, 0),
+        })
+    for extra_slug, extra_cnt in sorted(counts_by_slug.items()):
+        if extra_slug not in seen_slugs:
+            catalog.append({
+                "id": extra_slug,
+                "label": get_visual_context_label(extra_slug),
+                "count": extra_cnt,
+            })
+
+    return {
+        "contexts": catalog,
+        "unclassified_count": unclassified_count,
+        "ml_available": visual_classifier.is_available(),
+        "model": settings.VISUAL_CLASSIFIER_MODEL,
+    }
+
+
+@app.post("/api/admin/classify-previews")
+async def classify_stored_previews(
+    request: Request,
+    limit: int = Query(200, ge=1, le=2000),
+    force: bool = Query(False),
+    x_admin_token: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Classify stored preview screenshots using SigLIP 2 / CLIP (Admin Only)."""
+    check_admin_token(x_admin_token, request)
+    if not visual_classifier.is_available():
+        raise HTTPException(
+            status_code=501,
+            detail="Visual classifier ML dependencies not installed. Install requirements-ml.txt or run scripts/classify_previews.py.",
+        )
+
+    stmt = (
+        select(CameraFeedModel, CameraPreviewModel.image_bytes)
+        .join(
+            CameraPreviewModel,
+            and_(
+                CameraFeedModel.ip == CameraPreviewModel.ip,
+                CameraFeedModel.port == CameraPreviewModel.port,
+            ),
+        )
+    )
+    if not force:
+        stmt = stmt.where(CameraFeedModel.visual_context.is_(None))
+    stmt = stmt.order_by(CameraFeedModel.id).limit(limit)
+
+    res = await db.execute(stmt)
+    rows = res.all()
+    if not rows:
+        return {"classified": 0, "counts": {}, "model": settings.VISUAL_CLASSIFIER_MODEL}
+
+    raw_bytes_list = [r[1] for r in rows]
+    preds = await asyncio.to_thread(visual_classifier.classify_bytes_batch, raw_bytes_list)
+
+    from collections import Counter
+    counts: Counter = Counter()
+    for (feed_row, _), (ctx_slug, score) in zip(rows, preds):
+        feed_row.visual_context = ctx_slug
+        feed_row.visual_context_score = score
+        counts[ctx_slug] += 1
+    await db.commit()
+
+    return {
+        "classified": len(rows),
+        "counts": dict(counts),
+        "model": settings.VISUAL_CLASSIFIER_MODEL,
+    }
 
 # ==========================================
 # Awareness & Education Content

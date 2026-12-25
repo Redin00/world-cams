@@ -13,11 +13,14 @@ import httpx
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
 
-from backend.config import settings
+from backend.config import settings, get_legacy_ssl_context
 from backend.security import (
     is_https_camera_port,
     is_web_camera_port,
     inspect_stream_chunk_safety,
+    validate_camera_ip,
+    validate_camera_url,
+    extract_stream_sources_from_html,
 )
 from backend.services.tor_service import tor_service
 
@@ -41,7 +44,7 @@ class CameraReconService:
         # In-memory TTL cache for Shodan screenshots: (ip, port) -> (expires_at, status_code, bytes, content_type)
         self._preview_cache: OrderedDict[Tuple[str, int], Tuple[float, int, Optional[bytes], str]] = OrderedDict()
         self._preview_cache_max = 500
-        self._preview_inflight: Dict[Tuple[str, int], asyncio.Task] = {}
+        self._preview_inflight: Dict[Tuple[str, int, bool], asyncio.Task] = {}
         self._internetdb_cache: OrderedDict[str, Tuple[float, Set[int]]] = OrderedDict()
         self._internetdb_cache_max = 500
         self._internetdb_inflight: Dict[str, asyncio.Task] = {}
@@ -51,6 +54,7 @@ class CameraReconService:
         self._preview_direct_client: Optional[httpx.AsyncClient] = None
         self._web_preview_direct_blocked_until: float = 0.0
         self._pending_import_previews: Dict[Tuple[str, int], Tuple[bytes, str]] = {}
+        self._pending_import_previews_by_token: Dict[str, Dict[Tuple[str, int], Tuple[bytes, str, str]]] = {}
         self.headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -110,18 +114,38 @@ class CameraReconService:
                 "message": f"Connection error: {e}"
             }
 
-    async def search(self, query: str = "port:554", limit: int = 8000, mode: str = "scraper") -> Dict[str, Any]:
+    async def search(
+        self,
+        query: str = "port:554",
+        limit: int = 8000,
+        mode: str = "scraper",
+        extract_previews: bool = False,
+        skip_preview_endpoints: Optional[Set[Tuple[str, int]]] = None,
+    ) -> Dict[str, Any]:
         """
         Execute live camera reconnaissance using web scrapers or official Shodan API.
-        Supports retrieving up to 8,000+ camera targets.
+        Supports retrieving up to 8,000+ camera targets and optionally extracting
+        screenshot image bytes for database persistence.
         """
         # If user explicitly forces paid API mode:
         if mode == "api":
-            return await self._search_paid_shodan_api(query, limit)
+            return await self._search_paid_shodan_api(
+                query,
+                limit,
+                extract_previews=extract_previews,
+                skip_preview_endpoints=skip_preview_endpoints,
+            )
 
         # Default & primary engine: Zero-Credit Live Scraper
-        logger.info(f"Executing Live Camera Scrape for query: '{query}' (limit: {limit})...")
-        scrape_result = await self._scrape_live_cameras(query, limit)
+        logger.info(
+            f"Executing Live Camera Scrape for query: '{query}' (limit: {limit}, extract_previews: {extract_previews})..."
+        )
+        scrape_result = await self._scrape_live_cameras(
+            query,
+            limit,
+            extract_previews=extract_previews,
+            skip_preview_endpoints=skip_preview_endpoints,
+        )
 
         if scrape_result.get("total", 0) > 0:
             return scrape_result
@@ -132,15 +156,33 @@ class CameraReconService:
         demo_res["notice"] = "Live search completed. Showing matching feeds from local reconnaissance dataset."
         return demo_res
 
-    async def _scrape_live_cameras(self, query: str, limit: int = 20) -> Dict[str, Any]:
+    def _register_search_previews(
+        self, preview_map: Dict[Tuple[str, int], Tuple[bytes, str, str]]
+    ) -> Optional[str]:
+        """Store batch-extracted previews under an isolated token for `/api/shodan/search`."""
+        if not preview_map:
+            return None
+        token = uuid.uuid4().hex
+        self._pending_import_previews_by_token[token] = preview_map
+        for (ip, port), (img_bytes, ctype, _) in preview_map.items():
+            self._pending_import_previews[(str(ip), int(port))] = (img_bytes, ctype)
+        return token
+
+    async def _scrape_live_cameras(
+        self,
+        query: str,
+        limit: int = 20,
+        extract_previews: bool = False,
+        skip_preview_endpoints: Optional[Set[Tuple[str, int]]] = None,
+    ) -> Dict[str, Any]:
         """
         Multi-source scraper:
         1. Insecam exposed camera directory (Axis, Mobotix, Panasonic, Foscam, Bosch, Sony, or by Country).
         2. Shodan Web Facet (if accessible or if session cookie present).
         3. Batch GeoIP enrichment (ip-api.com).
+        4. Optional screenshot image-bytes extraction (direct HTTP/MJPEG snapshot + Shodan preview).
         """
         extracted_targets = []
-        q_lower = query.lower()
 
         # Step 1: Scrape live camera directory
         insecam_targets = await self._scrape_insecam(query, limit)
@@ -219,13 +261,29 @@ class CameraReconService:
                 "is_favorite": False
             })
 
-        return {
+        preview_map: Dict[Tuple[str, int], Tuple[bytes, str, str]] = {}
+        if extract_previews and final_feeds:
+            await self._extract_previews_for_feeds(
+                final_feeds,
+                preview_map,
+                skip_endpoints=skip_preview_endpoints,
+                max_live_probes=60,
+                max_shodan_probes=30,
+                budget_s=25.0,
+            )
+
+        res_payload: Dict[str, Any] = {
             "source": "live_scraper",
             "total": len(final_feeds),
             "results": final_feeds,
             "facets": {},
+            "previews_extracted": len(preview_map),
             "message": f"Successfully scraped and Geo-enriched {len(final_feeds)} live camera feeds without Shodan API query credits."
         }
+        token = self._register_search_previews(preview_map)
+        if token:
+            res_payload["_preview_token"] = token
+        return res_payload
 
     async def _scrape_insecam(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
         """Scrape camera directory based on vendor or country."""
@@ -265,14 +323,15 @@ class CameraReconService:
                     cards = soup.find_all("div", class_="thumbnail-item")
                     for card in cards:
                         img = card.find("img")
-                        src = img.get("src", "") if img else ""
+                        src = (img.get("src") or img.get("data-src") or "").strip() if img else ""
                         title = img.get("title", "") if img else ""
 
                         # Extract IP and port from image source
-                        m = re.search(r'http://([^:/]+)(?::(\d+))?', src)
+                        m = re.search(r'(https?)://([^:/]+)(?::(\d+))?', src, re.IGNORECASE)
                         if m:
-                            ip = m.group(1)
-                            port = int(m.group(2)) if m.group(2) else 8080
+                            scheme_insecam = m.group(1).lower()
+                            ip = m.group(2)
+                            port = int(m.group(3)) if m.group(3) else (443 if scheme_insecam == "https" else 80)
 
                             # Determine product from title
                             product = "Generic RTSP IP Cam"
@@ -363,7 +422,13 @@ class CameraReconService:
             logger.warning(f"Batch GeoIP lookup notice: {e}")
         return geo_map
 
-    async def _search_paid_shodan_api(self, query: str, limit: int) -> Dict[str, Any]:
+    async def _search_paid_shodan_api(
+        self,
+        query: str,
+        limit: int,
+        extract_previews: bool = False,
+        skip_preview_endpoints: Optional[Set[Tuple[str, int]]] = None,
+    ) -> Dict[str, Any]:
         """Query via paid Shodan REST API with multi-page retrieval support for up to 8,000+ targets."""
         if not self.api_key:
             return {
@@ -380,6 +445,40 @@ class CameraReconService:
         page = 1
         # Shodan returns 100 results per page
         max_pages = (target_limit + 99) // 100
+
+        async def _build_api_result(matches_slice: List[Dict[str, Any]], total_cnt: int, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            preview_map: Dict[Tuple[str, int], Tuple[bytes, str, str]] = {}
+            parsed = [
+                self._parse_shodan_match(
+                    m,
+                    extract_previews=extract_previews,
+                    preview_sink=preview_map,
+                    skip_preview_endpoints=skip_preview_endpoints,
+                )
+                for m in matches_slice
+            ]
+            if extract_previews and parsed:
+                await self._extract_previews_for_feeds(
+                    parsed,
+                    preview_map,
+                    skip_endpoints=skip_preview_endpoints,
+                    max_live_probes=40,
+                    max_shodan_probes=15,
+                    budget_s=18.0,
+                )
+            res_dict: Dict[str, Any] = {
+                "source": "shodan_api",
+                "total": total_cnt if total_cnt > 0 else len(parsed),
+                "results": parsed,
+                "facets": facets,
+                "previews_extracted": len(preview_map),
+            }
+            if extra:
+                res_dict.update(extra)
+            token = self._register_search_previews(preview_map)
+            if token:
+                res_dict["_preview_token"] = token
+            return res_dict
 
         try:
             async with await tor_service.create_http_client(self.base_url, verify=True, timeout=30.0) as client:
@@ -437,50 +536,54 @@ class CameraReconService:
                             }
                         break
 
-                parsed = [self._parse_shodan_match(m) for m in all_matches[:target_limit]]
-                return {
-                    "source": "shodan_api",
-                    "total": total_available if total_available > 0 else len(parsed),
-                    "results": parsed,
-                    "facets": facets,
-                    "message": f"Retrieved {len(parsed)} feeds via Shodan API (total matches in Shodan: {total_available})."
-                }
+                return await _build_api_result(
+                    all_matches[:target_limit],
+                    total_available,
+                    {"message": f"Retrieved {min(len(all_matches), target_limit)} feeds via Shodan API (total matches in Shodan: {total_available})."},
+                )
         except HTTPException:
             raise
         except Exception as e:
             if all_matches:
-                parsed = [self._parse_shodan_match(m) for m in all_matches[:target_limit]]
-                return {
-                    "source": "shodan_api",
-                    "total": len(parsed),
-                    "results": parsed,
-                    "facets": facets,
-                    "notice": f"Search partially completed before network notice: {e}"
-                }
+                return await _build_api_result(
+                    all_matches[:target_limit],
+                    len(all_matches[:target_limit]),
+                    {"notice": f"Search partially completed before network notice: {e}"},
+                )
             return {"source": "error", "total": 0, "results": [], "error": str(e)}
 
-    def _parse_shodan_match(self, match: Dict[str, Any]) -> Dict[str, Any]:
+    def _parse_shodan_match(
+        self,
+        match: Dict[str, Any],
+        extract_previews: bool = False,
+        preview_sink: Optional[Dict[Tuple[str, int], Tuple[bytes, str, str]]] = None,
+        skip_preview_endpoints: Optional[Set[Tuple[str, int]]] = None,
+    ) -> Dict[str, Any]:
         ip = match.get("ip_str", "127.0.0.1")
         port = match.get("port", 554)
         loc = match.get("location", {})
         org = match.get("org", "Unknown")
 
         # Extract embedded base64 screenshot if returned by Shodan API search match
-        sc = (match.get("opts") or {}).get("screenshot") or match.get("screenshot")
-        if isinstance(sc, dict):
-            b64_raw = sc.get("data") or ""
-            if isinstance(b64_raw, str) and b64_raw:
-                if b64_raw.startswith("data:") and ";base64," in b64_raw:
-                    b64_raw = b64_raw.split(";base64,", 1)[1]
-                try:
-                    decoded = base64.b64decode(b64_raw, validate=False)
-                    safe_ctype = self._detect_valid_image_type(decoded, str(sc.get("mime") or "image/jpeg"))
-                    if safe_ctype:
-                        p_int = int(port)
-                        self._put_preview_cache((str(ip), p_int), 200, decoded, safe_ctype, 1800.0)
-                        self._pending_import_previews[(str(ip), p_int)] = (decoded, safe_ctype)
-                except Exception:
-                    pass
+        ep = (str(ip), int(port))
+        if extract_previews and not (skip_preview_endpoints and ep in skip_preview_endpoints):
+            sc = (match.get("opts") or {}).get("screenshot") or match.get("screenshot")
+            if isinstance(sc, dict):
+                b64_raw = sc.get("data") or ""
+                if isinstance(b64_raw, str) and b64_raw:
+                    if b64_raw.startswith("data:") and ";base64," in b64_raw:
+                        b64_raw = b64_raw.split(";base64,", 1)[1]
+                    try:
+                        decoded = base64.b64decode(b64_raw, validate=False)
+                        safe_ctype = self._detect_valid_image_type(decoded, str(sc.get("mime") or "image/jpeg"))
+                        if safe_ctype:
+                            self._put_preview_cache(ep, 200, decoded, safe_ctype, 1800.0)
+                            if preview_sink is not None:
+                                preview_sink[ep] = (decoded, safe_ctype, "shodan_api")
+                            else:
+                                self._pending_import_previews[ep] = (decoded, safe_ctype)
+                    except Exception:
+                        pass
 
         return {
             "id": f"shodan-{ip.replace('.', '-')}-{port}",
@@ -683,6 +786,317 @@ class CameraReconService:
                 matched[ep] = val
         return matched
 
+    def pop_import_previews_by_token(
+        self,
+        token: Optional[str],
+        endpoints: Optional[List[Tuple[str, int]]] = None,
+    ) -> Dict[Tuple[str, int], Tuple[bytes, str, str]]:
+        """Retrieve and remove token-scoped preview bytes extracted during a recon search."""
+        if not token:
+            return {}
+        scoped = self._pending_import_previews_by_token.pop(token, None) or {}
+        if endpoints is None:
+            return scoped
+        wanted = {(str(ip), int(port)) for ip, port in endpoints}
+        return {ep: val for ep, val in scoped.items() if ep in wanted}
+
+    def _try_slice_mjpeg_frame(
+        self,
+        buf: bytearray,
+        boundary: Optional[str],
+        stream_ended: bool = False,
+    ) -> Optional[Tuple[bytes, str]]:
+        """Extract the first valid JPEG frame from a buffered multipart/MJPEG stream."""
+        soi = buf.find(b"\xff\xd8\xff")
+        if soi == -1:
+            return None
+
+        if boundary:
+            markers = []
+            raw_b = boundary.strip().strip('"').strip("'")
+            if raw_b:
+                markers.append(b"--" + raw_b.encode("latin-1", "ignore"))
+                stripped_b = raw_b.lstrip("-")
+                if stripped_b and stripped_b != raw_b:
+                    markers.append(b"--" + stripped_b.encode("latin-1", "ignore"))
+            for marker in markers:
+                b_idx = buf.find(marker, soi + 3)
+                if b_idx != -1:
+                    frame = bytes(buf[soi:b_idx]).rstrip(b"\r\n")
+                    safe_ctype = self._detect_valid_image_type(frame, "image/jpeg")
+                    if safe_ctype:
+                        return frame, safe_ctype
+
+        if not boundary or stream_ended:
+            eoi = buf.rfind(b"\xff\xd9", soi + 3) if stream_ended else buf.find(b"\xff\xd9", soi + 3)
+            if eoi != -1:
+                frame = bytes(buf[soi:eoi + 2])
+                safe_ctype = self._detect_valid_image_type(frame, "image/jpeg")
+                if safe_ctype:
+                    return frame, safe_ctype
+        return None
+
+    async def _fetch_http_snapshot_once(
+        self,
+        cand_url: str,
+        timeout_s: float = 4.5,
+        allow_html_extract: bool = True,
+    ) -> Optional[Tuple[bytes, str]]:
+        """
+        Safely fetch a single verified raster image (static JPEG/PNG/GIF/WebP, first frame of
+        an MJPEG stream, or embedded portal snapshot) from an HTTP/HTTPS camera URL.
+        Follows Tor routing when enabled and enforces SSRF/honeypot protections.
+        """
+        try:
+            curr_url = validate_camera_url(cand_url, allowed_schemes={"http", "https"})
+        except HTTPException:
+            return None
+
+        parsed_orig = urllib.parse.urlparse(curr_url)
+        orig_host = (parsed_orig.hostname or "").lower()
+        req_headers = {
+            "User-Agent": self.headers["User-Agent"],
+            "Accept": "image/avif,image/webp,image/apng,image/*,multipart/x-mixed-replace;q=0.8,*/*;q=0.5",
+        }
+        verify_arg = get_legacy_ssl_context() if curr_url.startswith("https://") else False
+
+        client = await tor_service.create_http_client(
+            curr_url,
+            verify=verify_arg,
+            timeout=timeout_s,
+            follow_redirects=False,
+            circuit_key=f"scrape-{orig_host}",
+        )
+        try:
+            # Handle up to 2 strictly same-host redirects manually
+            for _ in range(3):
+                req_obj = client.build_request("GET", curr_url, headers=req_headers)
+                resp = await client.send(req_obj, stream=True)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location", "")
+                    await resp.aclose()
+                    if not loc:
+                        return None
+                    next_url = urllib.parse.urljoin(curr_url, loc)
+                    np = urllib.parse.urlparse(next_url)
+                    if np.scheme not in ("http", "https") or (np.hostname or "").lower() != orig_host:
+                        return None
+                    curr_url = validate_camera_url(next_url, allowed_schemes={"http", "https"})
+                    continue
+                break
+            else:
+                return None
+
+            try:
+                if resp.status_code != 200:
+                    return None
+
+                ctype = (resp.headers.get("content-type") or "").lower()
+                is_mjpeg = "multipart/x-mixed-replace" in ctype
+                if is_mjpeg:
+                    m_bound = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', ctype, re.IGNORECASE)
+                    boundary = (m_bound.group(1) or m_bound.group(2)) if m_bound else None
+                    buf = bytearray()
+                    max_mjpeg_bytes = 1_572_864
+                    aiter = resp.aiter_bytes()
+                    deadline = time.monotonic() + max(timeout_s, 3.0)
+                    stream_ended = False
+                    while len(buf) < max_mjpeg_bytes and time.monotonic() < deadline:
+                        has_soi_eoi = False
+                        soi = buf.find(b"\xff\xd8\xff")
+                        if soi != -1 and buf.find(b"\xff\xd9", soi + 3) != -1:
+                            has_soi_eoi = True
+                        chunk_timeout = 0.8 if has_soi_eoi else max(0.4, deadline - time.monotonic())
+                        try:
+                            chunk = await asyncio.wait_for(aiter.__anext__(), timeout=chunk_timeout)
+                        except StopAsyncIteration:
+                            stream_ended = True
+                            break
+                        except asyncio.TimeoutError:
+                            stream_ended = True
+                            break
+                        if not chunk:
+                            continue
+                        buf.extend(chunk[: max_mjpeg_bytes - len(buf)])
+                        sliced = self._try_slice_mjpeg_frame(buf, boundary, stream_ended=False)
+                        if sliced:
+                            return sliced
+                        # Reject HTML/script portals disguised with multipart header
+                        head_low = bytes(buf[:256]).lstrip().lower()
+                        if head_low.startswith((b"<!doctype", b"<html", b"<script", b"<svg", b"mz", b"\x7felf")):
+                            return None
+                    return self._try_slice_mjpeg_frame(buf, boundary, stream_ended=True)
+
+                # Static image, HTML web portal, or generic binary stream
+                is_html = "text/html" in ctype or "application/xhtml" in ctype
+                max_read = 131_072 if is_html else 2_097_152
+                buf = bytearray()
+                first_checked = False
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    if not first_checked:
+                        first_checked = True
+                        stripped = chunk.lstrip()[:128].lower()
+                        if stripped.startswith((b"<!doctype", b"<html", b"<head", b"<body")):
+                            is_html = True
+                            max_read = 131_072
+                    buf.extend(chunk[: max_read - len(buf)])
+                    if len(buf) >= max_read:
+                        break
+            finally:
+                await resp.aclose()
+        except HTTPException as he:
+            if he.status_code == 503:
+                raise
+            return None
+        except Exception:
+            return None
+        finally:
+            await client.aclose()
+
+        raw_bytes = bytes(buf)
+        if not raw_bytes:
+            return None
+
+        if is_html:
+            if not allow_html_extract:
+                return None
+            portal_info = extract_stream_sources_from_html(
+                raw_bytes.decode("utf-8", errors="ignore"), curr_url
+            )
+            for sub_url in (portal_info.get("http_candidates") or [])[:2]:
+                res = await self._fetch_http_snapshot_once(
+                    sub_url, timeout_s=min(timeout_s, 3.5), allow_html_extract=False
+                )
+                if res:
+                    return res
+            return None
+
+        safe_ctype = self._detect_valid_image_type(raw_bytes, ctype)
+        if safe_ctype:
+            return raw_bytes, safe_ctype
+        return None
+
+    async def _fetch_live_camera_frame(
+        self, ip: str, port: int, candidate_urls: List[str]
+    ) -> Optional[Tuple[bytes, str]]:
+        """Validate target IP/port and probe candidate HTTP(S) URLs for live camera image bytes."""
+        try:
+            validate_camera_ip(ip, port)
+        except HTTPException:
+            return None
+
+        seen: Set[str] = set()
+        candidates: List[str] = []
+        for raw_u in candidate_urls:
+            u = (raw_u or "").replace("&amp;", "&").strip()
+            if not u or "images.unsplash.com" in u or u in seen:
+                continue
+            if not u.startswith(("http://", "https://")):
+                continue
+            seen.add(u)
+            candidates.append(u)
+            if u.startswith("https://"):
+                http_alt = u.replace("https://", "http://", 1)
+                if http_alt not in seen:
+                    seen.add(http_alt)
+                    candidates.append(http_alt)
+
+        for cand in candidates[:3]:
+            res = await self._fetch_http_snapshot_once(cand, timeout_s=4.5, allow_html_extract=True)
+            if res:
+                return res
+        return None
+
+    async def _extract_previews_for_feeds(
+        self,
+        feeds: List[Dict[str, Any]],
+        preview_map: Dict[Tuple[str, int], Tuple[bytes, str, str]],
+        skip_endpoints: Optional[Set[Tuple[str, int]]] = None,
+        max_live_probes: int = 60,
+        max_shodan_probes: int = 30,
+        budget_s: float = 25.0,
+    ) -> None:
+        """
+        Populate `preview_map[(ip, port)] = (image_bytes, content_type, source)` for feeds
+        that do not already have stored/extracted previews, within bounded concurrency and time.
+        Never invokes paid Shodan `/shodan/host/{ip}` API fallback during batch scraping.
+        """
+        deadline = time.monotonic() + max(1.0, float(budget_s))
+
+        def _should_skip(ip: str, port: int) -> bool:
+            ep = (str(ip), int(port))
+            return ep in preview_map or bool(skip_endpoints and ep in skip_endpoints)
+
+        # Phase 1: Concurrent live HTTP / MJPEG snapshot extraction for HTTP camera targets
+        live_jobs: List[Tuple[str, int, List[str]]] = []
+        for f in feeds:
+            ip = str(f.get("ip") or "").strip()
+            if not ip:
+                continue
+            port = int(f.get("port") or 554)
+            if _should_skip(ip, port):
+                continue
+
+            cand_urls: List[str] = []
+            for key_u in ("screenshot_url", "rtsp_url"):
+                val_u = str(f.get(key_u) or "").strip()
+                if val_u.startswith(("http://", "https://")) and "images.unsplash.com" not in val_u:
+                    cand_urls.append(val_u)
+            if not cand_urls and is_web_camera_port(port):
+                scheme = "https" if is_https_camera_port(port) else "http"
+                cand_urls.append(f"{scheme}://{ip}:{port}/")
+
+            if cand_urls:
+                live_jobs.append((ip, port, cand_urls))
+            if len(live_jobs) >= max_live_probes:
+                break
+
+        if live_jobs and time.monotonic() < deadline:
+            sem = asyncio.Semaphore(6)
+
+            async def _run_live_job(j_ip: str, j_port: int, j_urls: List[str]) -> None:
+                if time.monotonic() >= deadline:
+                    return
+                async with sem:
+                    if time.monotonic() >= deadline:
+                        return
+                    frame = await self._fetch_live_camera_frame(j_ip, j_port, j_urls)
+                    if frame:
+                        img_bytes, ctype = frame
+                        ep = (j_ip, j_port)
+                        preview_map[ep] = (img_bytes, ctype, "live_scraper")
+                        self._put_preview_cache(ep, 200, img_bytes, ctype, 1800.0)
+
+            await asyncio.gather(*(_run_live_job(ip, p, urls) for ip, p, urls in live_jobs))
+
+        # Phase 2: Paced Shodan web screenshot fallback (`www.shodan.io/host/{ip}/image?p={port}`, no API credit spend)
+        if max_shodan_probes <= 0 or time.monotonic() >= deadline:
+            return
+        if time.monotonic() < self._web_preview_direct_blocked_until:
+            return
+
+        shodan_count = 0
+        for f in feeds:
+            if shodan_count >= max_shodan_probes or time.monotonic() >= deadline:
+                break
+            ip = str(f.get("ip") or "").strip()
+            if not ip:
+                continue
+            port = int(f.get("port") or 554)
+            if _should_skip(ip, port):
+                continue
+
+            shodan_count += 1
+            img_bytes, ctype, status_code = await self.fetch_shodan_screenshot(
+                ip, port, allow_api_fallback=False
+            )
+            if status_code == 200 and img_bytes:
+                preview_map[(ip, port)] = (img_bytes, ctype, "shodan")
+            elif status_code in (403, 429):
+                break
+
     async def aclose(self) -> None:
         if self._preview_direct_client is not None and not self._preview_direct_client.is_closed:
             await self._preview_direct_client.aclose()
@@ -773,6 +1187,7 @@ class CameraReconService:
         port: int,
         base_url_override: Optional[str] = None,
         force_refresh: bool = False,
+        allow_api_fallback: bool = True,
     ) -> Tuple[Optional[bytes], str, int]:
         """
         Fetch cached or live Shodan host screenshot from:
@@ -780,7 +1195,7 @@ class CameraReconService:
         Always uses the server/VPS direct IP (bypassing Tor, since preview lookups
         only query Shodan and Cloudflare blocks Tor exit nodes with 403 Forbidden).
         Falls back to official Shodan API (/shodan/host/{ip}) if www.shodan.io
-        returns 403 and SHODAN_API_KEY is configured.
+        returns 403 and SHODAN_API_KEY is configured (unless `allow_api_fallback=False`).
         Returns (image_bytes, content_type, status_code).
         """
         cache_key = (str(ip), int(port))
@@ -800,7 +1215,8 @@ class CameraReconService:
         target_url = f"{base_web}/host/{urllib.parse.quote(str(ip), safe='')}/image?p={int(port)}"
 
         # Coalesce concurrent identical requests when not using an override
-        inflight = None if base_url_override else self._preview_inflight.get(cache_key)
+        inflight_key = (str(ip), int(port), bool(allow_api_fallback))
+        inflight = None if base_url_override else self._preview_inflight.get(inflight_key)
         if inflight is not None:
             return await inflight
 
@@ -811,7 +1227,7 @@ class CameraReconService:
                     f"[PREVIEW] www.shodan.io 403 cooldown active for {ip}:{port} "
                     f"(remaining={self._web_preview_direct_blocked_until - time.monotonic():.1f}s, api_key={bool(self.api_key)})"
                 )
-                if self.api_key:
+                if self.api_key and allow_api_fallback:
                     return await self._fetch_screenshot_via_shodan_api(ip, int(port))
                 return None, "", 403
 
@@ -879,10 +1295,10 @@ class CameraReconService:
                     return None, "", 429
 
                 if resp.status_code == 403:
-                    logger.info(f"www.shodan.io returned 403 Forbidden for {ip}:{port} (api_fallback={bool(self.api_key and not base_url_override)})")
+                    logger.info(f"www.shodan.io returned 403 Forbidden for {ip}:{port} (api_fallback={bool(self.api_key and not base_url_override and allow_api_fallback)})")
                     if not base_url_override:
                         self._web_preview_direct_blocked_until = time.monotonic() + 300.0
-                    if self.api_key and not base_url_override:
+                    if self.api_key and not base_url_override and allow_api_fallback:
                         return await self._fetch_screenshot_via_shodan_api(ip, int(port))
                     return None, "", 403
 
@@ -915,11 +1331,11 @@ class CameraReconService:
             return await _do_fetch()
 
         task = asyncio.create_task(_do_fetch())
-        self._preview_inflight[cache_key] = task
+        self._preview_inflight[inflight_key] = task
         try:
             return await task
         finally:
-            self._preview_inflight.pop(cache_key, None)
+            self._preview_inflight.pop(inflight_key, None)
 
 shodan_service = CameraReconService()
 

@@ -89,8 +89,8 @@ class StreamPlayer {
     this.auditProduct = document.getElementById('audit-product');
     this.auditOrg = document.getElementById('audit-org');
     this.auditAsn = document.getElementById('audit-asn');
+    this.auditContext = document.getElementById('audit-context');
     this.auditRtsp = document.getElementById('audit-rtsp');
-    this.auditPath = document.getElementById('audit-path');
     this.auditBanner = document.getElementById('audit-banner');
     this.auditNotes = document.getElementById('audit-notes-text');
 
@@ -750,8 +750,18 @@ class StreamPlayer {
     if (this.auditProduct) this.auditProduct.textContent = feed.product;
     if (this.auditOrg) this.auditOrg.textContent = feed.org || 'Unknown Org';
     if (this.auditAsn) this.auditAsn.textContent = feed.asn || 'N/A';
+    if (this.auditContext) {
+      if (feed.visual_context) {
+        const ctxLabel = window.app?.formatVisualContext?.(feed.visual_context) || feed.visual_context;
+        const pct = (feed.visual_context_score !== null && feed.visual_context_score !== undefined)
+          ? ` (${Math.round(Number(feed.visual_context_score) * 100)}%)`
+          : '';
+        this.auditContext.textContent = `${ctxLabel}${pct}`;
+      } else {
+        this.auditContext.textContent = 'Unclassified';
+      }
+    }
     this.updateRtspSourceDisplay(feed.rtsp_url);
-    if (this.auditPath) this.auditPath.textContent = feed.stream_path;
     if (this.auditBanner) this.auditBanner.textContent = feed.banner || 'RTSP/1.0 200 OK\r\nServer: IP Camera Streaming Server';
     if (this.auditNotes) this.auditNotes.textContent = feed.notes || 'Exposed surveillance endpoint discovered without access control restriction.';
 
@@ -766,8 +776,21 @@ class StreamPlayer {
           feed.banner = full.banner || null;
           feed.notes = full.notes || null;
           feed.tags = full.tags || [];
+          feed.visual_context = full.visual_context || null;
+          feed.visual_context_score = full.visual_context_score ?? null;
           feed._compact = false;
           if (this.activeFeedId === targetId) {
+            if (this.auditContext) {
+              if (feed.visual_context) {
+                const ctxLabel = window.app?.formatVisualContext?.(feed.visual_context) || feed.visual_context;
+                const pct = (feed.visual_context_score !== null && feed.visual_context_score !== undefined)
+                  ? ` (${Math.round(Number(feed.visual_context_score) * 100)}%)`
+                  : '';
+                this.auditContext.textContent = `${ctxLabel}${pct}`;
+              } else {
+                this.auditContext.textContent = 'Unclassified';
+              }
+            }
             if (this.auditBanner) this.auditBanner.textContent = feed.banner || 'RTSP/1.0 200 OK\r\nServer: IP Camera Streaming Server';
             if (this.auditNotes) this.auditNotes.textContent = feed.notes || 'Exposed surveillance endpoint discovered without access control restriction.';
           }

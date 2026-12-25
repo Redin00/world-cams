@@ -9,6 +9,9 @@ class AppController {
     this.totalFeedsCount = 0;
     this.feedsLoadGen = 0;
     this.feedsLoadAbort = null;
+    this._isLoadingFeeds = false;
+    this.facetsLoadGen = 0;
+    this.facetsLoadAbort = null;
     this.directPageCache = new Map();
     this.directPageInflight = new Set();
     this.selectedFeed = null;
@@ -20,7 +23,7 @@ class AppController {
     this.randomSkippedIds = new Set();
     this.currentPage = 1;
     this.pageSize = 60;
-    this.autoLoadListPreviews = localStorage.getItem('worldcams_list_previews') === '1';
+    this.autoLoadListPreviews = false;
     this.previewObserver = null;
     this.cardFeedMap = new WeakMap();
     this.cardHoverTimer = null;
@@ -31,12 +34,16 @@ class AppController {
       org: '',
       port: '',
       product: '',
+      visual_context: '',
       auth_status: '',
       search: '',
       is_favorite: null,
       limit: 50000,
       offset: 0
     };
+    this.filterOrder = [];
+    this.countryLabels = {};
+    this.visualContextLabels = {};
 
     this.initElements();
     this.initEventListeners();
@@ -51,6 +58,8 @@ class AppController {
     this.orgSelect = document.getElementById('filter-org');
     this.portSelect = document.getElementById('filter-port');
     this.productSelect = document.getElementById('filter-product');
+    this.contextSelect = document.getElementById('filter-context');
+    this.activeFiltersBar = document.getElementById('active-filters-bar');
     this.btnFilterFavorites = document.getElementById('btn-filter-favorites');
     this.favFilterCount = document.getElementById('fav-filter-count');
     this.btnRandomCamera = document.getElementById('btn-random-camera');
@@ -73,7 +82,6 @@ class AppController {
     this.tabCountFav = document.getElementById('tab-count-fav');
     this.btnSidebarRandomCam = document.getElementById('btn-sidebar-random-cam');
     this.btnPlayerRandomCam = document.getElementById('btn-player-random-cam');
-    this.btnToggleListPreviews = document.getElementById('btn-toggle-list-previews');
     this.feedHoverPreview = document.getElementById('feed-hover-preview');
     this.feedHoverPreviewImg = document.getElementById('feed-hover-preview-img');
     this.feedHoverPreviewState = document.getElementById('feed-hover-preview-state');
@@ -139,37 +147,35 @@ class AppController {
       this.btnClearSearch.style.display = e.target.value ? 'block' : 'none';
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
-        this.currentFilters.search = e.target.value.trim();
-        this.loadFeeds();
+        this.applyFilterChange('search', e.target.value.trim());
       }, 300);
     });
 
     this.btnClearSearch.addEventListener('click', () => {
       this.searchInput.value = '';
       this.btnClearSearch.style.display = 'none';
-      this.currentFilters.search = '';
-      this.loadFeeds();
+      this.applyFilterChange('search', '');
     });
 
-    // Dropdown filters
+    // Dropdown filters (cascading: changing any filter updates both feeds and remaining facets)
     this.countrySelect.addEventListener('change', (e) => {
-      this.currentFilters.country = e.target.value;
-      this.loadFeeds();
+      this.applyFilterChange('country', e.target.value);
     });
 
     this.orgSelect.addEventListener('change', (e) => {
-      this.currentFilters.org = e.target.value;
-      this.loadFeeds();
+      this.applyFilterChange('org', e.target.value);
     });
 
     this.portSelect.addEventListener('change', (e) => {
-      this.currentFilters.port = e.target.value;
-      this.loadFeeds();
+      this.applyFilterChange('port', e.target.value);
     });
 
     this.productSelect.addEventListener('change', (e) => {
-      this.currentFilters.product = e.target.value;
-      this.loadFeeds();
+      this.applyFilterChange('product', e.target.value);
+    });
+
+    this.contextSelect?.addEventListener('change', (e) => {
+      this.applyFilterChange('visual_context', e.target.value);
     });
 
     // Favorites Filter Button in Toolbar
@@ -189,10 +195,8 @@ class AppController {
     // Unauthenticated Metric Filter Toggle in Header Navbar
     this.metricUnauth?.addEventListener('click', () => {
       const nextAuth = this.currentFilters.auth_status === 'unauthenticated' ? '' : 'unauthenticated';
-      this.currentFilters.auth_status = nextAuth;
       this.metricUnauth.classList.toggle('active', nextAuth === 'unauthenticated');
-      this.loadFeeds();
-      this.updateFilterBadgeDot();
+      this.applyFilterChange('auth_status', nextAuth);
       if (window.innerWidth <= 900) {
         this.switchMobileTab('feeds');
       }
@@ -213,11 +217,7 @@ class AppController {
     this.btnSidebarRandomCam?.addEventListener('click', onRandomClick);
     this.btnPlayerRandomCam?.addEventListener('click', onRandomClick);
 
-    // List Shodan Previews Toggle & Scroll Dismiss
-    this.btnToggleListPreviews?.addEventListener('click', () => {
-      this.toggleListPreviews();
-    });
-    this.updateListPreviewsButton();
+    // Dismiss hover preview on feed list scroll
     this.feedGrid?.addEventListener('scroll', () => this.hideCardHoverPreview(), { passive: true });
 
     this.btnReset.addEventListener('click', () => {
@@ -349,6 +349,23 @@ class AppController {
     document.getElementById('btn-execute-shodan')?.addEventListener('click', () => {
       this.executeShodanSearch();
     });
+
+    // Keep screenshot image-bytes extraction synced with DB import toggle
+    const importDbCb = document.getElementById('shodan-import-db');
+    const extractPreviewsCb = document.getElementById('shodan-extract-previews');
+    const extractPreviewsLabel = document.getElementById('shodan-extract-previews-label');
+    if (importDbCb && extractPreviewsCb) {
+      const syncExtractPreviewToggle = () => {
+        const enabled = importDbCb.checked;
+        extractPreviewsCb.disabled = !enabled;
+        if (!enabled) {
+          extractPreviewsCb.checked = false;
+        }
+        extractPreviewsLabel?.classList.toggle('disabled', !enabled);
+      };
+      importDbCb.addEventListener('change', syncExtractPreviewToggle);
+      syncExtractPreviewToggle();
+    }
 
     // Save Settings
     document.getElementById('btn-save-settings')?.addEventListener('click', () => {
@@ -649,7 +666,7 @@ class AppController {
     if (window.lucide) {
       lucide.createIcons();
     }
-    if (mode === 'grid') {
+    if (this.currentViewMode === 'grid') {
       setTimeout(() => this.observeVisibleCardsForPreviews(), 60);
     }
 
@@ -677,11 +694,138 @@ class AppController {
     }
   }
 
+  _syncFilterOrder(key, isActive) {
+    this.filterOrder = this.filterOrder.filter(k => k !== key);
+    if (isActive) {
+      this.filterOrder.push(key);
+    }
+  }
+
+  _formatFilterChip(key) {
+    const val = this.currentFilters[key];
+    switch (key) {
+      case 'country': {
+        const name = (this.countryLabels && this.countryLabels[val]) ? `${this.countryLabels[val]} (${val})` : val;
+        return { label: 'Country', text: name };
+      }
+      case 'org':
+        return { label: 'Org', text: String(val) };
+      case 'port':
+        return { label: 'Port', text: String(val) };
+      case 'product':
+        return { label: 'Product', text: String(val) };
+      case 'visual_context':
+        return { label: 'Context', text: this.formatVisualContext(val) };
+      case 'auth_status':
+        return { label: 'Auth', text: String(val) };
+      case 'is_favorite':
+        return { label: 'Collection', text: 'Favorites' };
+      case 'search':
+        return { label: 'Search', text: `"${String(val)}"` };
+      default:
+        return { label: key, text: String(val) };
+    }
+  }
+
+  renderActiveFilterChain() {
+    if (!this.activeFiltersBar) return;
+    const activeKeys = this.filterOrder.filter(k => {
+      const v = this.currentFilters[k];
+      return v !== '' && v !== null && v !== undefined && v !== false;
+    });
+    if (activeKeys.length === 0) {
+      this.activeFiltersBar.style.display = 'none';
+      this.activeFiltersBar.innerHTML = '';
+      return;
+    }
+
+    const esc = window.escapeHtml || (s => String(s ?? ''));
+    const parts = ['<span class="filter-chain-label">Filter Chain:</span>'];
+    activeKeys.forEach((key, idx) => {
+      if (idx > 0) {
+        parts.push('<span class="filter-chip-sep">&rarr;</span>');
+      }
+      const { label, text } = this._formatFilterChip(key);
+      parts.push(`
+        <span class="filter-chip" data-filter-key="${esc(key)}" title="${esc(label)}: ${esc(text)}">
+          <span class="filter-chip-idx">${idx + 1}.</span>
+          <strong>${esc(label)}:</strong>
+          <span class="filter-chip-val">${esc(text)}</span>
+          <button type="button" class="filter-chip-remove" data-filter-key="${esc(key)}" aria-label="Remove ${esc(label)} filter">&times;</button>
+        </span>
+      `);
+    });
+
+    const matchStr = this._isLoadingFeeds
+      ? 'Filtering...'
+      : `${Number(this.totalFeedsCount || 0).toLocaleString()} match${this.totalFeedsCount === 1 ? '' : 'es'}`;
+    parts.push(`
+      <span class="filter-chain-meta">
+        <span>${matchStr}</span>
+        <button type="button" class="filter-chip-clear" id="btn-chain-clear-all">Clear all</button>
+      </span>
+    `);
+
+    this.activeFiltersBar.innerHTML = parts.join('');
+    this.activeFiltersBar.style.display = 'flex';
+
+    this.activeFiltersBar.querySelectorAll('.filter-chip-remove').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.filterKey;
+        if (k) this.removeFilterChip(k);
+      });
+    });
+    this.activeFiltersBar.querySelector('#btn-chain-clear-all')?.addEventListener('click', () => {
+      this.resetFilters();
+    });
+  }
+
+  removeFilterChip(key) {
+    if (key === 'search') {
+      if (this.searchInput) this.searchInput.value = '';
+      if (this.btnClearSearch) this.btnClearSearch.style.display = 'none';
+      this.applyFilterChange('search', '');
+    } else if (key === 'country') {
+      if (this.countrySelect) this.countrySelect.value = '';
+      this.applyFilterChange('country', '');
+    } else if (key === 'org') {
+      if (this.orgSelect) this.orgSelect.value = '';
+      this.applyFilterChange('org', '');
+    } else if (key === 'port') {
+      if (this.portSelect) this.portSelect.value = '';
+      this.applyFilterChange('port', '');
+    } else if (key === 'product') {
+      if (this.productSelect) this.productSelect.value = '';
+      this.applyFilterChange('product', '');
+    } else if (key === 'visual_context') {
+      if (this.contextSelect) this.contextSelect.value = '';
+      this.applyFilterChange('visual_context', '');
+    } else if (key === 'auth_status') {
+      this.metricUnauth?.classList.remove('active');
+      this.applyFilterChange('auth_status', '');
+    } else if (key === 'is_favorite') {
+      this.setFavoritesFilter(false);
+    }
+  }
+
+  applyFilterChange(key, value) {
+    this.currentFilters[key] = value;
+    const isActive = value !== '' && value !== null && value !== undefined && value !== false;
+    this._syncFilterOrder(key, isActive);
+    this.renderActiveFilterChain();
+    this.updateFilterBadgeDot();
+    this.loadFacets();
+    this.loadFeeds();
+  }
+
   setFavoritesFilter(enableFav) {
     if (enableFav && !this.isAdminAuthorized) {
       this.requireAdmin(() => {
         this.currentFilters.is_favorite = true;
+        this._syncFilterOrder('is_favorite', true);
         this.updateFavoritesUIState();
+        this.renderActiveFilterChain();
+        this.updateFilterBadgeDot();
         this.loadFacets();
         this.loadFeeds();
         if (window.worldMap) {
@@ -692,10 +836,15 @@ class AppController {
     }
     if (enableFav) {
       this.currentFilters.is_favorite = true;
+      this._syncFilterOrder('is_favorite', true);
     } else {
       this.currentFilters.is_favorite = null;
+      this._syncFilterOrder('is_favorite', false);
     }
     this.updateFavoritesUIState();
+    this.renderActiveFilterChain();
+    this.updateFilterBadgeDot();
+    this.loadFacets();
     this.loadFeeds();
     if (window.worldMap) {
       window.worldMap.recenter();
@@ -722,6 +871,7 @@ class AppController {
       this.currentFilters.org ||
       this.currentFilters.port ||
       this.currentFilters.product ||
+      this.currentFilters.visual_context ||
       this.currentFilters.auth_status ||
       (this.currentFilters.is_favorite === true)
     );
@@ -1026,108 +1176,195 @@ class AppController {
     });
   }
 
+  _setSelectPreservingValue(selectEl, activeVal, fallbackLabel = null) {
+    if (!selectEl) return;
+    if (!activeVal) {
+      selectEl.value = '';
+      return;
+    }
+    const targetStr = String(activeVal);
+    const hasOption = Array.from(selectEl.options).some(opt => opt.value === targetStr);
+    if (!hasOption) {
+      const opt = document.createElement('option');
+      opt.value = targetStr;
+      opt.textContent = fallbackLabel || targetStr;
+      selectEl.appendChild(opt);
+    }
+    selectEl.value = targetStr;
+  }
+
   async loadFacets() {
+    this.facetsLoadAbort?.abort();
+    const controller = new AbortController();
+    this.facetsLoadAbort = controller;
+    const gen = ++this.facetsLoadGen;
+
     try {
       const token = this.getAdminToken();
       const headers = token ? { 'X-Admin-Token': token } : {};
-      const res = await fetch('/api/facets', { headers });
-      if (res.ok) {
-        const facets = await res.json();
-        
-        const esc = window.escapeHtml || (s => String(s ?? ''));
+      const facetParams = this._buildFilterQueryParams();
+      const qs = facetParams.toString();
+      const res = await fetch(qs ? `/api/facets?${qs}` : '/api/facets', {
+        headers,
+        signal: controller.signal
+      });
+      if (!res.ok || gen !== this.facetsLoadGen) return;
 
-        // Populate Countries
-        this.countrySelect.innerHTML = '<option value="">All Countries</option>';
-        facets.countries.forEach(c => {
-          this.countrySelect.innerHTML += `<option value="${esc(c.code)}">${esc(c.name)} (${Number(c.count) || 0})</option>`;
-        });
+      const facets = await res.json();
+      if (gen !== this.facetsLoadGen) return;
 
-        // Populate Orgs
-        this.orgSelect.innerHTML = '<option value="">All Organizations</option>';
-        facets.orgs.forEach(o => {
-          this.orgSelect.innerHTML += `<option value="${esc(o.name)}">${esc(o.name)} (${Number(o.count) || 0})</option>`;
-        });
+      const esc = window.escapeHtml || (s => String(s ?? ''));
 
-        // Populate Products
-        this.productSelect.innerHTML = '<option value="">All Products</option>';
-        facets.products.forEach(p => {
-          this.productSelect.innerHTML += `<option value="${esc(p.name)}">${esc(p.name)} (${Number(p.count) || 0})</option>`;
-        });
+      // Populate Countries (preserve selected value)
+      const currentCountry = this.currentFilters.country || '';
+      const countryOpts = ['<option value="">All Countries</option>'];
+      facets.countries.forEach(c => {
+        if (!c.code) return;
+        this.countryLabels[c.code] = c.name;
+        countryOpts.push(`<option value="${esc(c.code)}">${esc(c.name)} (${(Number(c.count) || 0).toLocaleString()})</option>`);
+      });
+      this.countrySelect.innerHTML = countryOpts.join('');
+      this._setSelectPreservingValue(
+        this.countrySelect,
+        currentCountry,
+        this.countryLabels[currentCountry] || currentCountry
+      );
 
-        // Populate Ports
-        if (this.portSelect && facets.ports) {
-          const currentPort = this.portSelect.value;
-          const portLabels = {
-            '554': 'Port 554 (RTSP)',
-            '443': 'Port 443 (HTTPS Web)',
-            '8443': 'Port 8443 (HTTPS Web)',
-            '80': 'Port 80 (HTTP Web)',
-            '81': 'Port 81 (HTTP Web)',
-            '82': 'Port 82 (HTTP Web)',
-            '83': 'Port 83 (HTTP Web)',
-            '84': 'Port 84 (HTTP Web)',
-            '85': 'Port 85 (HTTP Web)',
-            '88': 'Port 88 (HTTP Web)',
-            '90': 'Port 90 (HTTP Web)',
-            '8554': 'Port 8554 (Alt RTSP)',
-            '8080': 'Port 8080 (HTTP Web)',
-            '8081': 'Port 8081 (HTTP Web)',
-            '8000': 'Port 8000 (Hikvision Web)',
-            '8050': 'Port 8050 (Panasonic Web)',
-            '37777': 'Port 37777 (Dahua)'
-          };
-          this.portSelect.innerHTML = '<option value="">All Ports</option>';
-          facets.ports.forEach(p => {
-            const pNum = Number(p.name);
-            let label = portLabels[p.name];
-            if (!label) {
-              if (window.isHttpsCameraPort && window.isHttpsCameraPort(pNum)) {
-                label = `Port ${esc(p.name)} (HTTPS Web)`;
-              } else if (window.isWebCameraPort && window.isWebCameraPort(pNum)) {
-                label = `Port ${esc(p.name)} (HTTP Web)`;
-              } else {
-                label = `Port ${esc(p.name)}`;
-              }
-            }
-            this.portSelect.innerHTML += `<option value="${esc(p.name)}">${label} (${(Number(p.count) || 0).toLocaleString()})</option>`;
-          });
-          if (currentPort) {
-            this.portSelect.value = currentPort;
+      // Populate Orgs (preserve selected value)
+      const currentOrg = this.currentFilters.org || '';
+      const orgOpts = ['<option value="">All Organizations</option>'];
+      facets.orgs.forEach(o => {
+        orgOpts.push(`<option value="${esc(o.name)}">${esc(o.name)} (${(Number(o.count) || 0).toLocaleString()})</option>`);
+      });
+      this.orgSelect.innerHTML = orgOpts.join('');
+      this._setSelectPreservingValue(this.orgSelect, currentOrg);
+
+      // Populate Products (preserve selected value)
+      const currentProduct = this.currentFilters.product || '';
+      const prodOpts = ['<option value="">All Products</option>'];
+      facets.products.forEach(p => {
+        prodOpts.push(`<option value="${esc(p.name)}">${esc(p.name)} (${(Number(p.count) || 0).toLocaleString()})</option>`);
+      });
+      this.productSelect.innerHTML = prodOpts.join('');
+      this._setSelectPreservingValue(this.productSelect, currentProduct);
+
+      // Populate Visual Contexts (preserve selected value; backend includes accurate unclassified count)
+      if (this.contextSelect) {
+        const currentCtx = this.currentFilters.visual_context || '';
+        const ctxItems = Array.isArray(facets.visual_contexts) ? facets.visual_contexts : [];
+        const ctxOpts = ['<option value="">All Visual Contexts</option>'];
+        ctxItems.forEach(vc => {
+          const code = String(vc.code || '');
+          if (!code) return;
+          const cnt = Number(vc.count) || 0;
+          if (code !== 'unclassified') {
+            this.visualContextLabels[code] = vc.name || code;
           }
-        }
-
-        // Update stats
-        this.statTotal.textContent = facets.total_cameras;
-        this.statUnauth.textContent = facets.unauthenticated_count;
-        if (this.statFavorites) {
-          this.statFavorites.textContent = facets.favorites_count || 0;
-        }
-        if (this.tabCountFav) {
-          this.tabCountFav.textContent = (facets.favorites_count || 0).toLocaleString();
-        }
-        if (this.favFilterCount) {
-          this.favFilterCount.textContent = (facets.favorites_count || 0).toLocaleString();
-        }
-        if (this.tabCountAll) {
-          this.tabCountAll.textContent = (facets.total_cameras || 0).toLocaleString();
-        }
+          ctxOpts.push(`<option value="${esc(code)}">${esc(vc.name || code)} (${cnt.toLocaleString()})</option>`);
+        });
+        this.contextSelect.innerHTML = ctxOpts.join('');
+        this._setSelectPreservingValue(
+          this.contextSelect,
+          currentCtx,
+          currentCtx ? this.formatVisualContext(currentCtx) : null
+        );
       }
+
+      // Populate Ports (preserve selected value)
+      if (this.portSelect && facets.ports) {
+        const currentPort = this.currentFilters.port || '';
+        const portLabels = {
+          '554': 'Port 554 (RTSP)',
+          '443': 'Port 443 (HTTPS Web)',
+          '8443': 'Port 8443 (HTTPS Web)',
+          '80': 'Port 80 (HTTP Web)',
+          '81': 'Port 81 (HTTP Web)',
+          '82': 'Port 82 (HTTP Web)',
+          '83': 'Port 83 (HTTP Web)',
+          '84': 'Port 84 (HTTP Web)',
+          '85': 'Port 85 (HTTP Web)',
+          '88': 'Port 88 (HTTP Web)',
+          '90': 'Port 90 (HTTP Web)',
+          '8554': 'Port 8554 (Alt RTSP)',
+          '8080': 'Port 8080 (HTTP Web)',
+          '8081': 'Port 8081 (HTTP Web)',
+          '8000': 'Port 8000 (Hikvision Web)',
+          '8050': 'Port 8050 (Panasonic Web)',
+          '37777': 'Port 37777 (Dahua)'
+        };
+        const portOpts = ['<option value="">All Ports</option>'];
+        facets.ports.forEach(p => {
+          const pNum = Number(p.name);
+          let label = portLabels[p.name];
+          if (!label) {
+            if (window.isHttpsCameraPort && window.isHttpsCameraPort(pNum)) {
+              label = `Port ${esc(p.name)} (HTTPS Web)`;
+            } else if (window.isWebCameraPort && window.isWebCameraPort(pNum)) {
+              label = `Port ${esc(p.name)} (HTTP Web)`;
+            } else {
+              label = `Port ${esc(p.name)}`;
+            }
+          }
+          portOpts.push(`<option value="${esc(p.name)}">${label} (${(Number(p.count) || 0).toLocaleString()})</option>`);
+        });
+        this.portSelect.innerHTML = portOpts.join('');
+        this._setSelectPreservingValue(
+          this.portSelect,
+          currentPort,
+          currentPort ? (portLabels[currentPort] || `Port ${currentPort}`) : null
+        );
+      }
+
+      // Update stats
+      this.statTotal.textContent = facets.total_cameras;
+      this.statUnauth.textContent = facets.unauthenticated_count;
+      if (this.statFavorites) {
+        this.statFavorites.textContent = facets.favorites_count || 0;
+      }
+      if (this.tabCountFav) {
+        this.tabCountFav.textContent = (facets.favorites_count || 0).toLocaleString();
+      }
+      if (this.favFilterCount) {
+        this.favFilterCount.textContent = (facets.favorites_count || 0).toLocaleString();
+      }
+      if (this.tabCountAll) {
+        this.tabCountAll.textContent = (facets.total_cameras || 0).toLocaleString();
+      }
+      this.renderActiveFilterChain();
     } catch (err) {
-      console.error('Failed to load facets:', err);
+      if (err?.name !== 'AbortError') {
+        console.error('Failed to load facets:', err);
+      }
     }
   }
 
-  _buildFeedParams(limit, offset = 0, compact = false, progressive = true) {
+  formatVisualContext(slug) {
+    if (!slug) return '';
+    const key = String(slug);
+    if (key === 'unclassified') return 'Unclassified';
+    if (this.visualContextLabels && this.visualContextLabels[key]) {
+      return this.visualContextLabels[key];
+    }
+    return key.replace(/_/g, ' ').replace(/\b\w/g, ch => ch.toUpperCase());
+  }
+
+  _buildFilterQueryParams() {
     const params = new URLSearchParams();
     if (this.currentFilters.country) params.append('country', this.currentFilters.country);
     if (this.currentFilters.org) params.append('org', this.currentFilters.org);
     if (this.currentFilters.port) params.append('port', this.currentFilters.port);
     if (this.currentFilters.product) params.append('product', this.currentFilters.product);
+    if (this.currentFilters.visual_context) params.append('visual_context', this.currentFilters.visual_context);
     if (this.currentFilters.auth_status) params.append('auth_status', this.currentFilters.auth_status);
     if (this.currentFilters.search) params.append('search', this.currentFilters.search);
     if (this.currentFilters.is_favorite !== null && this.currentFilters.is_favorite !== undefined) {
       params.append('is_favorite', this.currentFilters.is_favorite);
     }
+    return params;
+  }
+
+  _buildFeedParams(limit, offset = 0, compact = false, progressive = true) {
+    const params = this._buildFilterQueryParams();
     params.append('limit', String(limit));
     params.append('offset', String(offset));
     if (progressive) params.append('progressive', 'true');
@@ -1169,8 +1406,11 @@ class AppController {
     this.feedsLoadAbort = controller;
     const signal = controller.signal;
     const gen = ++this.feedsLoadGen;
+    this._isLoadingFeeds = true;
     this.directPageCache.clear();
     this.directPageInflight.clear();
+    window.shodanPreview?.cancelBackgroundJobs?.();
+    this.renderActiveFilterChain();
 
     const token = this.getAdminToken();
     const headers = token ? { 'X-Admin-Token': token } : {};
@@ -1180,11 +1420,24 @@ class AppController {
       // Phase 1: Instant initial chunk (exact Page 1 size with full metadata for immediate display)
       const firstParams = this._buildFeedParams(this.pageSize, 0, false, true);
       const res = await fetch(`/api/feeds?${firstParams.toString()}`, { headers, signal });
-      if (!res.ok || gen !== this.feedsLoadGen) return;
+      if (gen !== this.feedsLoadGen) return;
+      if (!res.ok) {
+        this._isLoadingFeeds = false;
+        this.feeds = [];
+        this.totalFeedsCount = 0;
+        this.feedCountEl.textContent = '0';
+        if (window.worldMap) {
+          window.worldMap.renderMarkers([], 0);
+        }
+        this.renderFeedGrid(true);
+        this.renderActiveFilterChain();
+        return;
+      }
 
       const data = await res.json();
       if (gen !== this.feedsLoadGen) return;
 
+      this._isLoadingFeeds = false;
       const firstItems = data.items || [];
       this.feeds = firstItems;
       this.totalFeedsCount = Number.isFinite(Number(data.total))
@@ -1209,6 +1462,7 @@ class AppController {
         this.selectFeed(this.feeds[0], false);
       }
       this.updateFilterBadgeDot();
+      this.renderActiveFilterChain();
 
       // If caller restored a deeper page (e.g. Page 5 after deleting/favoriting), hydrate it immediately
       if (this.currentPage > 1 && this.feeds.length < this.currentPage * this.pageSize) {
@@ -1280,6 +1534,10 @@ class AppController {
     } catch (err) {
       if (err?.name !== 'AbortError') {
         console.error('Failed to load feeds:', err);
+        if (gen === this.feedsLoadGen) {
+          this._isLoadingFeeds = false;
+          this.renderActiveFilterChain();
+        }
       }
     }
   }
@@ -1310,26 +1568,6 @@ class AppController {
       if (this.batchSelectAll) {
         this.batchSelectAll.checked = false;
       }
-    }
-  }
-
-  updateListPreviewsButton() {
-    if (!this.btnToggleListPreviews) return;
-    this.btnToggleListPreviews.classList.toggle('active', Boolean(this.autoLoadListPreviews));
-    this.btnToggleListPreviews.title = this.autoLoadListPreviews
-      ? 'Auto-loading Shodan screenshot previews for visible cards (click to disable)'
-      : 'Auto-load Shodan screenshot previews in the camera list (click to enable)';
-  }
-
-  toggleListPreviews() {
-    this.autoLoadListPreviews = !this.autoLoadListPreviews;
-    localStorage.setItem('worldcams_list_previews', this.autoLoadListPreviews ? '1' : '0');
-    this.updateListPreviewsButton();
-    if (this.autoLoadListPreviews) {
-      this.observeVisibleCardsForPreviews();
-    } else {
-      window.shodanPreview?.cancelBackgroundJobs?.();
-      this.observeVisibleCardsForPreviews();
     }
   }
 
@@ -1662,6 +1900,13 @@ class AppController {
       const safeCountry = esc(feed.country_name || 'Unknown');
       const safeCountryCode = esc(feed.country_code || 'XX');
       const safeOrg = esc(feed.org || 'Unknown');
+      const ctxLabel = feed.visual_context ? esc(this.formatVisualContext(feed.visual_context)) : '';
+      const ctxScorePct = (feed.visual_context_score !== null && feed.visual_context_score !== undefined)
+        ? ` (${Math.round(Number(feed.visual_context_score) * 100)}%)`
+        : '';
+      const ctxBadgeHtml = ctxLabel
+        ? `<span class="feed-card-context-badge" title="Visual context: ${ctxLabel}${ctxScorePct}">${ctxLabel}</span>`
+        : '';
 
       card.innerHTML = `
         <!-- Multi-select checkbox -->
@@ -1681,12 +1926,12 @@ class AppController {
 
         <div class="feed-card-thumb ${hasCachedShodan ? 'has-shodan-preview' : ''} ${isUnavailable ? 'is-unavailable' : ''}">
           <img src="${thumb}" alt="${safeProduct}" loading="lazy">
-          <span class="thumb-shodan-badge">SHODAN</span>
           <span class="thumb-unavailable-badge">CAM UNAVAILABLE</span>
         </div>
         <div class="feed-card-info">
           <div class="feed-card-header">
             <span class="feed-card-product" title="${safeProduct}">${safeProduct}</span>
+            ${ctxBadgeHtml}
           </div>
           <div class="feed-card-ip">
             <span>${safeIp}</span>
@@ -1872,8 +2117,8 @@ class AppController {
 
     let chosenFeed = null;
 
-    // Pick from currently loaded feeds list if there are multiple feeds
-    if (this.feeds && this.feeds.length > 1) {
+    // Pick from currently loaded feeds list (strictly honoring active filter chain)
+    if (this.feeds && this.feeds.length > 0) {
       // Avoid current feed and recently unreachable feeds skipped during random browsing
       const currentId = this.selectedFeed?.id;
       let available = this.feeds.filter(f => f.id !== currentId && !this.randomSkippedIds.has(f.id));
@@ -1885,9 +2130,12 @@ class AppController {
       const idx = Math.floor(Math.random() * available.length);
       chosenFeed = available[idx];
     } else {
-      // Otherwise fetch directly from backend /api/feeds/random
+      // Fallback to backend random endpoint scoped to active filters
       try {
-        const res = await fetch('/api/feeds/random');
+        const token = this.getAdminToken();
+        const headers = token ? { 'X-Admin-Token': token } : {};
+        const qs = this._buildFilterQueryParams().toString();
+        const res = await fetch(qs ? `/api/feeds/random?${qs}` : '/api/feeds/random', { headers });
         if (res.ok) {
           chosenFeed = await res.json();
         }
@@ -2089,12 +2337,14 @@ class AppController {
     this.orgSelect.value = '';
     this.portSelect.value = '';
     this.productSelect.value = '';
+    if (this.contextSelect) this.contextSelect.value = '';
 
     this.currentFilters = {
       country: '',
       org: '',
       port: '',
       product: '',
+      visual_context: '',
       auth_status: '',
       search: '',
       is_favorite: null,
@@ -2102,10 +2352,13 @@ class AppController {
       offset: 0
     };
 
+    this.filterOrder = [];
     this.metricUnauth?.classList.remove('active');
     this.updateFavoritesUIState();
-    this.loadFeeds();
+    this.renderActiveFilterChain();
     this.updateFilterBadgeDot();
+    this.loadFacets();
+    this.loadFeeds();
     if (window.worldMap) {
       window.worldMap.recenter();
     }
@@ -2123,7 +2376,8 @@ class AppController {
     }
 
     const mode = document.getElementById('shodan-mode')?.value || 'scraper';
-    const importDb = document.getElementById('shodan-import-db').checked;
+    const importDb = Boolean(document.getElementById('shodan-import-db')?.checked);
+    const extractPreviews = Boolean(importDb && document.getElementById('shodan-extract-previews')?.checked);
     const statusMsg = document.getElementById('shodan-status-msg');
     const executeBtn = document.getElementById('btn-execute-shodan');
 
@@ -2135,11 +2389,12 @@ class AppController {
       statusMsg.style.display = 'block';
       statusMsg.className = 'alert-box info';
 
+      const previewNote = extractPreviews ? ' + extracting screenshot image bytes into DB' : '';
       if (mode === 'api') {
         const estPages = Math.ceil(limit / 100);
-        statusMsg.textContent = `Querying Shodan API (requesting up to ${limit.toLocaleString()} cameras across ${estPages} pages)... Please wait.`;
+        statusMsg.textContent = `Querying Shodan API (requesting up to ${limit.toLocaleString()} cameras across ${estPages} pages${previewNote})... Please wait.`;
       } else {
-        statusMsg.textContent = `Crawling live camera directory & resolving GeoIP (up to ${limit.toLocaleString()} cameras)...`;
+        statusMsg.textContent = `Crawling live camera directory & resolving GeoIP (up to ${limit.toLocaleString()} cameras${previewNote})...`;
       }
 
       try {
@@ -2153,6 +2408,7 @@ class AppController {
             query: query,
             limit: limit,
             import_to_db: importDb,
+            extract_previews: extractPreviews,
             mode: mode
           })
         });
@@ -2177,7 +2433,11 @@ class AppController {
           statusMsg.className = 'alert-box success';
           const totalFound = (data.total !== undefined ? data.total : data.results?.length || 0).toLocaleString();
           const importedCount = (data.imported_to_db || 0).toLocaleString();
+          const previewsSaved = (data.previews_saved || 0);
           let msg = `Discovered <strong>${esc(totalFound)}</strong> cameras (Source: ${esc(data.source)}). Ingested <strong>${esc(importedCount)}</strong> new feeds into database.`;
+          if (extractPreviews) {
+            msg += ` Stored <strong>${esc(previewsSaved.toLocaleString())}</strong> screenshot image-bytes previews in DB.`;
+          }
           if (data.message) {
             msg += `<br><small style="color:var(--text-muted);">${esc(data.message)}</small>`;
           }
@@ -2185,6 +2445,10 @@ class AppController {
             msg += `<br><small style="color:var(--accent-amber);">${esc(data.notice)}</small>`;
           }
           statusMsg.innerHTML = msg;
+
+          if (previewsSaved > 0 && window.shodanPreview) {
+            window.shodanPreview.clearCache();
+          }
 
           // Reload feeds and facets
           await this.loadFacets();
@@ -2204,7 +2468,7 @@ class AppController {
       } finally {
         setTimeout(() => {
           executeBtn.disabled = false;
-          executeBtn.innerHTML = '<i data-lucide="radar"></i> Launch Reconnaissance';
+          executeBtn.innerHTML = '<i data-lucide="radar"></i> Execute Search';
           lucide.createIcons();
         }, 1200);
       }

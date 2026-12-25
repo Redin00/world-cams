@@ -46,6 +46,8 @@ class CameraFeedModel(Base):
     is_favorite = Column(Boolean, default=False, index=True)
     availability_status = Column(String(32), default="unknown", index=True)  # unknown, available, unavailable
     availability_checked_at = Column(String(64), nullable=True)
+    visual_context = Column(String(64), nullable=True, index=True)
+    visual_context_score = Column(Float, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -81,6 +83,8 @@ class CameraFeedModel(Base):
             "is_favorite": self.is_favorite,
             "availability_status": self.availability_status or "unknown",
             "availability_checked_at": self.availability_checked_at,
+            "visual_context": self.visual_context,
+            "visual_context_score": self.visual_context_score,
             "hls_url": f"{settings.effective_hls_url}/{self.stream_path}",
             "webrtc_url": f"{settings.effective_whep_url}/{self.stream_path}"
         }
@@ -111,6 +115,62 @@ async def get_stored_preview(
     return res.scalar_one_or_none()
 
 
+async def upsert_stored_previews_batch(
+    db: AsyncSession,
+    items: List[Dict[str, Any]],
+    chunk_size: int = 100,
+) -> int:
+    """
+    Batch insert or update preview image bytes in SQLite (`camera_previews`).
+    Deduplicates by (ip, port) and commits in chunks for fast imports.
+    """
+    if not items:
+        return 0
+
+    now = datetime.now(timezone.utc)
+    deduped: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    for item in items:
+        img_bytes = item.get("image_bytes")
+        ip_val = item.get("ip")
+        port_val = item.get("port")
+        if not img_bytes or not ip_val or port_val is None:
+            continue
+        key = (str(ip_val), int(port_val))
+        existing = deduped.get(key)
+        feed_id = item.get("feed_id") or (existing.get("feed_id") if existing else None)
+        deduped[key] = {
+            "ip": key[0],
+            "port": key[1],
+            "feed_id": feed_id,
+            "image_bytes": img_bytes,
+            "content_type": item.get("content_type") or "image/jpeg",
+            "source": item.get("source") or "shodan",
+            "updated_at": now,
+        }
+
+    rows = list(deduped.values())
+    if not rows:
+        return 0
+
+    for i in range(0, len(rows), max(1, int(chunk_size))):
+        chunk = rows[i:i + max(1, int(chunk_size))]
+        stmt = sqlite_insert(CameraPreviewModel).values(chunk)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["ip", "port"],
+            set_={
+                "feed_id": func.coalesce(stmt.excluded.feed_id, CameraPreviewModel.feed_id),
+                "image_bytes": stmt.excluded.image_bytes,
+                "content_type": stmt.excluded.content_type,
+                "source": stmt.excluded.source,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        )
+        await db.execute(stmt)
+        await db.commit()
+
+    return len(rows)
+
+
 async def upsert_stored_preview(
     db: AsyncSession,
     ip: str,
@@ -121,32 +181,19 @@ async def upsert_stored_preview(
     feed_id: Optional[str] = None,
 ) -> None:
     """Insert or update preview image bytes in SQLite."""
-    if not image_bytes:
-        return
-    now = datetime.now(timezone.utc)
-    stmt = sqlite_insert(CameraPreviewModel).values(
-        ip=str(ip),
-        port=int(port),
-        feed_id=feed_id,
-        image_bytes=image_bytes,
-        content_type=content_type or "image/jpeg",
-        source=source or "shodan",
-        updated_at=now,
+    await upsert_stored_previews_batch(
+        db,
+        [
+            {
+                "ip": ip,
+                "port": port,
+                "image_bytes": image_bytes,
+                "content_type": content_type,
+                "source": source,
+                "feed_id": feed_id,
+            }
+        ],
     )
-    update_cols: Dict[str, Any] = {
-        "image_bytes": stmt.excluded.image_bytes,
-        "content_type": stmt.excluded.content_type,
-        "source": stmt.excluded.source,
-        "updated_at": stmt.excluded.updated_at,
-    }
-    if feed_id:
-        update_cols["feed_id"] = stmt.excluded.feed_id
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["ip", "port"],
-        set_=update_cols,
-    )
-    await db.execute(stmt)
-    await db.commit()
 
 
 async def get_stored_preview_endpoints(db: AsyncSession) -> Set[Tuple[str, int]]:
@@ -218,4 +265,15 @@ async def init_db():
         if "availability_checked_at" not in existing_cols:
             await conn.execute(
                 text("ALTER TABLE camera_feeds ADD COLUMN availability_checked_at VARCHAR(64)")
+            )
+        if "visual_context" not in existing_cols:
+            await conn.execute(
+                text("ALTER TABLE camera_feeds ADD COLUMN visual_context VARCHAR(64)")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_camera_feeds_visual_context ON camera_feeds (visual_context)")
+            )
+        if "visual_context_score" not in existing_cols:
+            await conn.execute(
+                text("ALTER TABLE camera_feeds ADD COLUMN visual_context_score FLOAT")
             )

@@ -34,6 +34,8 @@ class CameraFeedResponse(CameraFeedBase):
     has_preview: bool = False
     availability_status: str = "unknown"
     availability_checked_at: Optional[str] = None
+    visual_context: Optional[str] = None
+    visual_context_score: Optional[float] = None
 
 class CameraFeedUpdate(BaseModel):
     is_favorite: Optional[bool] = None
@@ -52,6 +54,7 @@ class FilterQuery(BaseModel):
     auth_status: Optional[str] = None
     search: Optional[str] = None
     is_favorite: Optional[bool] = None
+    visual_context: Optional[str] = None
     limit: int = 1000
     offset: int = 0
 
@@ -66,6 +69,7 @@ class FacetSummary(BaseModel):
     ports: List[FacetItem]
     products: List[FacetItem]
     risk_levels: List[FacetItem]
+    visual_contexts: List[FacetItem] = Field(default_factory=list)
     total_cameras: int
     unauthenticated_count: int
     favorites_count: int = 0
@@ -138,7 +142,8 @@ class ShodanSearchQuery(BaseModel):
     query: str = 'port:554 has_screenshot:true'
     limit: int = 8000
     import_to_db: bool = True
-    mode: str = 'auto'  # 'auto', 'live', 'demo'
+    extract_previews: bool = False
+    mode: str = 'auto'  # 'auto', 'scraper', 'api'
 
 class ShodanKeyRequest(BaseModel):
     api_key: str

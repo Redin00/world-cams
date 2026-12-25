@@ -146,7 +146,6 @@ class WorldMap {
     if (previewState.status === 'ok' && previewState.url) {
       mediaHtml = `
         <img class="map-preview-img" src="${previewState.url}" alt="${product}">
-        <span class="map-preview-badge">SHODAN</span>
       `;
     } else if (previewState.status === 'loading') {
       mediaHtml = `
@@ -267,13 +266,9 @@ class WorldMap {
           const img = document.createElement('img');
           img.className = 'map-popup-preview-img';
           img.src = res.url;
-          img.alt = feed.product || 'Shodan Preview';
+          img.alt = feed.product || 'Camera Preview';
           previewBox.innerHTML = '';
           previewBox.appendChild(img);
-          const badge = document.createElement('span');
-          badge.className = 'map-preview-badge';
-          badge.textContent = 'SHODAN';
-          previewBox.appendChild(badge);
         } else {
           const emptyMsg = res.status === 'tor_offline'
             ? 'Tor proxy offline'
@@ -305,6 +300,8 @@ class WorldMap {
   renderMarkers(feeds, totalExpected = null) {
     if (!this.markersGroup) return;
     this.hideHoverTooltip();
+    this._hasOpenPopup = false;
+    this._isSpiderfied = false;
     this.markersGroup.clearLayers();
     this.currentBounds = [];
     this.renderedLocationCount = 0;
