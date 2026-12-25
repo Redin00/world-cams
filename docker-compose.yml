@@ -34,6 +34,8 @@ services:
       TOR_SOCKS_PORT: "${TOR_SOCKS_PORT:-9050}"
       TOR_CONTROL_PORT: "${TOR_CONTROL_PORT:-9051}"
       TOR_CONTROL_PASSWORD: "${TOR_CONTROL_PASSWORD:-}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}"
+      ALLOW_PRIVATE_CAMERA_IPS: "${ALLOW_PRIVATE_CAMERA_IPS:-false}"
     volumes:
       # Persist SQLite feeds, favorites, availability updates & cached previews on the host.
       # Swap to ./world_cams_large.db:/app/world_cams.db to use the full preview database.

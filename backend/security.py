@@ -58,28 +58,152 @@ def verify_admin_token_constant_time(token: Optional[str]) -> bool:
 
 
 # =====================================================================
-# 2. Sliding-Window Rate Limiter & Brute-Force Protection
+# 2. Trusted Proxy Resolution & Bounded Sliding-Window Rate Limiter
 # =====================================================================
+
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _parse_trusted_proxy_networks(spec: str) -> List[Any]:
+    networks = []
+    for raw in (spec or "").split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning(f"Ignoring invalid TRUSTED_PROXIES entry: {item!r}")
+    return networks
+
+
+def is_trusted_proxy(peer_ip: str) -> bool:
+    """Return True if the direct TCP peer IP belongs to settings.TRUSTED_PROXIES."""
+    if not peer_ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(peer_ip.strip().strip("[]"))
+    except ValueError:
+        return False
+    for net in _parse_trusted_proxy_networks(settings.TRUSTED_PROXIES):
+        if addr.version == net.version and addr in net:
+            return True
+    return False
+
+
+def get_client_ip(request: Optional[Request]) -> str:
+    """
+    Resolve the real client IP safely: honor X-Real-IP or right-to-left X-Forwarded-For
+    ONLY when the direct peer IP is in settings.TRUSTED_PROXIES.
+    """
+    if request is None:
+        return "local"
+    peer_ip = request.client.host if request.client else "unknown"
+    if not is_trusted_proxy(peer_ip):
+        return peer_ip
+
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        try:
+            return str(ipaddress.ip_address(real_ip))
+        except ValueError:
+            pass
+
+    xff = request.headers.get("x-forwarded-for") or ""
+    if xff:
+        for candidate in reversed([p.strip() for p in xff.split(",") if p.strip()]):
+            try:
+                parsed = ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if not is_trusted_proxy(str(parsed)):
+                return str(parsed)
+    return peer_ip
+
+
+def get_effective_host(request: Request) -> str:
+    """Return hostname (without port), honoring X-Forwarded-Host only from trusted proxies."""
+    peer_ip = request.client.host if request.client else ""
+    raw_host = ""
+    if is_trusted_proxy(peer_ip):
+        raw_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if not raw_host:
+        raw_host = (request.headers.get("host") or "").strip()
+    if raw_host.startswith("["):
+        return raw_host.split("]")[0].lstrip("[").strip().lower()
+    return raw_host.split(":")[0].strip().lower()
+
+
+def is_https_request(request: Request) -> bool:
+    """Return True if request arrived over HTTPS directly or via a trusted reverse proxy."""
+    if (request.url.scheme or "").lower() == "https":
+        return True
+    peer_ip = request.client.host if request.client else ""
+    if is_trusted_proxy(peer_ip):
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+    return False
+
 
 class RateLimiter:
     """
-    In-memory per-IP sliding window rate limiter for bot flood mitigation
-    and brute-force protection on authentication endpoints.
+    Bounded in-memory per-IP sliding window rate limiter for bot flood mitigation,
+    endpoint-specific quotas, and brute-force protection on authentication endpoints.
     """
-    def __init__(self):
+    def __init__(self, max_tracked_ips: int = 10000):
         self._general_requests: Dict[str, deque] = defaultdict(deque)
         self._admin_failures: Dict[str, deque] = defaultdict(deque)
+        self._buckets: Dict[str, Dict[str, deque]] = defaultdict(lambda: defaultdict(deque))
         self.general_window = 60.0
         self.general_max_requests = 360  # Max 360 API requests per minute per IP
         self.auth_window = 60.0
         self.auth_max_failures = 8       # Max 8 failed admin auth attempts per minute per IP
+        self.max_tracked_ips = max_tracked_ips
+        self._last_gc_at = 0.0
 
     def _prune(self, q: deque, now: float, window: float):
         while q and (now - q[0]) > window:
             q.popleft()
 
+    def _gc_store(self, store: Dict[str, deque], now: float, window: float):
+        expired = []
+        for ip_key, q in store.items():
+            self._prune(q, now, window)
+            if not q:
+                expired.append(ip_key)
+        for ip_key in expired:
+            store.pop(ip_key, None)
+        while len(store) > self.max_tracked_ips:
+            oldest_key = next(iter(store))
+            store.pop(oldest_key, None)
+
+    def _maybe_gc(self, now: float):
+        if (now - self._last_gc_at) < 30.0:
+            return
+        self._last_gc_at = now
+        self._gc_store(self._general_requests, now, self.general_window)
+        self._gc_store(self._admin_failures, now, self.auth_window)
+        for bucket_store in self._buckets.values():
+            self._gc_store(bucket_store, now, 60.0)
+
+    def check_bucket_rate(self, bucket: str, client_ip: str, max_requests: int, window: float = 60.0) -> bool:
+        now = time.monotonic()
+        self._maybe_gc(now)
+        store = self._buckets[bucket]
+        if len(store) >= self.max_tracked_ips and client_ip not in store:
+            self._gc_store(store, now, window)
+        q = store[client_ip]
+        self._prune(q, now, window)
+        if len(q) >= max_requests:
+            return False
+        q.append(now)
+        return True
+
     def check_general_rate(self, client_ip: str) -> bool:
         now = time.monotonic()
+        self._maybe_gc(now)
+        if len(self._general_requests) >= self.max_tracked_ips and client_ip not in self._general_requests:
+            self._gc_store(self._general_requests, now, self.general_window)
         q = self._general_requests[client_ip]
         self._prune(q, now, self.general_window)
         if len(q) >= self.general_max_requests:
@@ -89,18 +213,31 @@ class RateLimiter:
 
     def is_auth_locked_out(self, client_ip: str) -> bool:
         now = time.monotonic()
-        q = self._admin_failures[client_ip]
+        self._maybe_gc(now)
+        q = self._admin_failures.get(client_ip)
+        if not q:
+            return False
         self._prune(q, now, self.auth_window)
+        if not q:
+            self._admin_failures.pop(client_ip, None)
+            return False
         return len(q) >= self.auth_max_failures
 
     def record_auth_failure(self, client_ip: str):
         now = time.monotonic()
+        self._maybe_gc(now)
         q = self._admin_failures[client_ip]
         self._prune(q, now, self.auth_window)
         q.append(now)
 
     def clear_auth_failures(self, client_ip: str):
         self._admin_failures.pop(client_ip, None)
+
+    def reset_client(self, client_ip: str):
+        self._general_requests.pop(client_ip, None)
+        self._admin_failures.pop(client_ip, None)
+        for bucket_store in self._buckets.values():
+            bucket_store.pop(client_ip, None)
 
 
 rate_limiter = RateLimiter()
@@ -298,7 +435,7 @@ def validate_camera_ip(ip_str: str, port: Optional[int] = None) -> str:
             detail=f"SSRF Protection: Invalid camera IP address '{host}': hostnames and DNS rebinding targets are blocked."
         )
 
-    # Block Cloud Metadata / Link-Local (169.254.0.0/16, fe80::/10), Multicast, Unspecified (0.0.0.0), Reserved
+    # Block Cloud Metadata / Link-Local (169.254.0.0/16, fe80::/10), Multicast, Unspecified (0.0.0.0)
     if (
         ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -310,20 +447,39 @@ def validate_camera_ip(ip_str: str, port: Optional[int] = None) -> str:
             detail=f"SSRF Protection: Access to restricted address range ({ip_obj}) is forbidden."
         )
 
+    # Block private RFC1918, loopback, CGNAT, and reserved IP ranges unless explicitly enabled for local dev/tests
+    if not settings.ALLOW_PRIVATE_CAMERA_IPS:
+        is_cgnat = ip_obj.version == 4 and ip_obj in _CGNAT_NETWORK
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved or is_cgnat:
+            raise HTTPException(
+                status_code=403,
+                detail=f"SSRF Protection: Private, loopback, or reserved IP range ({ip_obj}) is forbidden."
+            )
+
     # Validate port if provided
     if port is not None:
-        if not (1 <= int(port) <= 65535):
+        port_num = int(port)
+        if not (1 <= port_num <= 65535):
             raise HTTPException(status_code=400, detail="Port number out of valid range (1-65535)")
-        if int(port) in FORBIDDEN_TARGET_PORTS:
+        if port_num in FORBIDDEN_TARGET_PORTS:
             raise HTTPException(
                 status_code=403,
-                detail=f"SSRF Protection: Port {port} is restricted and cannot be accessed."
+                detail=f"SSRF Protection: Port {port_num} is restricted and cannot be accessed."
             )
-        # Prevent loopback self-proxy into the FastAPI backend port (8000)
-        if ip_obj.is_loopback and int(port) == int(settings.APP_PORT):
+        # Prevent loopback self-proxy into local app, MediaMTX, or Tor infrastructure ports
+        forbidden_loopback_ports = {
+            int(settings.APP_PORT),
+            8888,
+            8889,
+            9997,
+            int(settings.TOR_SOCKS_PORT),
+            int(settings.TOR_CONTROL_PORT),
+            9150,
+        }
+        if ip_obj.is_loopback and port_num in forbidden_loopback_ports:
             raise HTTPException(
                 status_code=403,
-                detail="SSRF Protection: Loopback access to application server port is forbidden."
+                detail=f"SSRF Protection: Loopback access to local service port {port_num} is forbidden."
             )
 
     return str(ip_obj)
@@ -618,13 +774,31 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next):
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = get_client_ip(request)
         raw_path_bytes = request.scope.get("raw_path", b"")
         raw_path = raw_path_bytes.decode("latin-1", errors="ignore")
         path = request.url.path
         decoded_path = unquote(unquote(raw_path or path))
         raw_query = request.url.query or ""
         decoded_query = unquote_plus(unquote_plus(raw_query))
+
+        # 0. Enforce maximum Content-Length before reading request bodies
+        max_body = max(1024, int(settings.MAX_REQUEST_BODY_BYTES))
+        cl_hdr = request.headers.get("content-length")
+        if cl_hdr is not None:
+            try:
+                content_length = int(cl_hdr.strip())
+            except ValueError:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Payload Too Large: Invalid Content-Length header."}
+                )
+            if content_length < 0 or content_length > max_body:
+                logger.warning(f"[WAF] Rejected oversized body from {client_ip}: {content_length} bytes on {path}")
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Payload Too Large: Request body exceeds {max_body} bytes."}
+                )
 
         # 1. Block Path Traversal & Sensitive File Probes
         if (
@@ -649,7 +823,8 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Forbidden: Automated scanner blocked."}
             )
 
-        # 3. Rate Limiting Check (exempt read-only HLS media chunks & cached preview thumbnails from the 360/min API cap)
+        # 3. Rate Limiting Check (exempt read-only HLS media chunks & cached preview thumbnails from the 360/min API cap;
+        #    upstream Shodan preview fetches are separately rate-limited inside /api/proxy/preview)
         if not (request.method == "GET" and (path.startswith("/api/hls/") or path == "/api/proxy/preview")):
             if not rate_limiter.check_general_rate(client_ip):
                 logger.warning(f"[WAF] Rate limit exceeded for {client_ip}")
@@ -657,6 +832,26 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
                     status_code=429,
                     content={"detail": "Too Many Requests: Rate limit exceeded. Please slow down."}
                 )
+
+        # 3b. Dedicated per-IP rate limits on active network probing & heavy endpoints
+        if request.method == "POST":
+            if (
+                path in ("/api/streams/play", "/api/streams/resolve-rtsp", "/api/streams/retry-default-creds")
+                or re.match(r"^/api/feeds/[^/]+/availability$", path)
+            ):
+                if not rate_limiter.check_bucket_rate("active_probe", client_ip, max_requests=60, window=60.0):
+                    logger.warning(f"[WAF] Active-probe rate limit exceeded for {client_ip} on {path}")
+                    return JSONResponse(
+                        status_code=429,
+                        content={"detail": "Too Many Requests: Active stream probing rate limit exceeded."}
+                    )
+            elif path in ("/api/shodan/search", "/api/admin/classify-previews"):
+                if not rate_limiter.check_bucket_rate("heavy_ops", client_ip, max_requests=20, window=60.0):
+                    logger.warning(f"[WAF] Heavy-op rate limit exceeded for {client_ip} on {path}")
+                    return JSONResponse(
+                        status_code=429,
+                        content={"detail": "Too Many Requests: Operation rate limit exceeded."}
+                    )
 
         # 4. Inspect Query Parameters & Path for SQLi, XSS, and Command Injection
         inspection_target = f"{decoded_path}?{decoded_query}" if decoded_query else decoded_path
@@ -681,7 +876,31 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
                     content={"detail": f"Forbidden (CSRF Protection): {csrf_error}"}
                 )
 
+            # 5b. Inspect JSON request bodies against SQLi, XSS, CmdInj and enforce actual byte cap
+            req_ctype = (request.headers.get("content-type") or "").lower()
+            if request.method in ("POST", "PUT", "PATCH") and "application/json" in req_ctype:
+                body_bytes = await request.body()
+                if len(body_bytes) > max_body:
+                    logger.warning(f"[WAF] Rejected oversized JSON body from {client_ip}: {len(body_bytes)} bytes on {path}")
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": f"Payload Too Large: Request body exceeds {max_body} bytes."}
+                    )
+                if body_bytes:
+                    body_text = body_bytes.decode("utf-8", errors="ignore")
+                    if (
+                        SQLI_PAYLOAD_RE.search(body_text)
+                        or XSS_PAYLOAD_RE.search(body_text)
+                        or CMD_INJECTION_RE.search(body_text)
+                    ):
+                        logger.warning(f"[WAF] Blocked malicious JSON body payload from {client_ip} on {path}")
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": "Forbidden: Malicious payload in request body blocked by WAF."}
+                        )
+
         response = await call_next(request)
+        https_req = is_https_request(request)
 
         # 6. Issue or self-heal CSRF Cookie on entry HTML pages (endpoint /api/security/csrf sets its own matching cookie)
         existing_csrf = request.cookies.get("worldcams_csrf")
@@ -694,6 +913,7 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
                 value=csrf_token,
                 httponly=False,  # Accessible to same-origin JS to populate X-CSRF-Token header
                 samesite="lax",
+                secure=https_req,
                 path="/"
             )
 
@@ -701,6 +921,9 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         response.headers.setdefault("X-XSS-Protection", "1; mode=block")
+        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
+        if https_req:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         # Use strict-origin-when-cross-origin so OpenStreetMap tile servers receive the origin Referer
         # (required by OSM Tile Usage Policy) without leaking internal paths or query parameters.
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -718,9 +941,10 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
                 "style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com; "
                 "font-src 'self' https://fonts.gstatic.com data:; "
                 "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.openstreetmap.org https://images.unsplash.com; "
-                "media-src 'self' blob: http: https:; "
-                "frame-src 'self' http: https:; "
-                "connect-src 'self' http: https: ws: wss:; "
+                "media-src 'self' blob:; "
+                "frame-src 'self'; "
+                "connect-src 'self' blob:; "
+                "frame-ancestors 'self'; "
                 "object-src 'none'; "
                 "base-uri 'self'; "
                 "form-action 'self';"
@@ -732,15 +956,11 @@ class SecurityWAFMiddleware(BaseHTTPMiddleware):
     def _verify_csrf_protection(request: Request) -> Optional[str]:
         """
         Multi-layered CSRF defense for state-changing requests:
-        - Layer 1: Origin / Referer Host matching & Sec-Fetch-Site verification
+        - Layer 1: Origin / Referer Host matching & Sec-Fetch-Site verification (trusted-proxy aware)
         - Layer 2: Reject cross-origin simple form Content-Types (application/x-www-form-urlencoded, multipart/form-data, text/plain)
         - Layer 3: Double-Submit Cookie or Browser Same-Origin Custom Header / Fetch verification
         """
-        host_hdr = (
-            request.headers.get("x-forwarded-host")
-            or request.headers.get("host")
-            or ""
-        ).split(":")[0].strip().lower()
+        host_hdr = get_effective_host(request)
 
         allowed_local_hosts = {host_hdr, "localhost", "127.0.0.1", "test"}
 

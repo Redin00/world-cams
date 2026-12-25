@@ -1,6 +1,10 @@
 import asyncio
+import os
 import sys
 from pathlib import Path
+
+# Permit loopback mock camera servers during automated tests while keeping production default False
+os.environ["ALLOW_PRIVATE_CAMERA_IPS"] = "true"
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -2041,6 +2045,139 @@ async def test_full_pipeline():
             print("    -> Cascading chained facets, exact product/org filters, smart search, filtered random, and security guards verified")
         finally:
             await client.post("/api/feeds/batch-delete", json={"feed_ids": [cf_id_1, cf_id_2]}, headers=tor_admin_headers)
+
+        # 25. Enhanced WAF Hardening (Private/Loopback SSRF, Trusted Proxy IP/CSRF, Body WAF/413, Bucket Rate Limits, HTTPS CSP/HSTS)
+        print("[*] Testing enhanced WAF hardening (SSRF RFC1918, trusted proxy isolation, body WAF/413, rate buckets, HSTS/CSP)...")
+        from backend.config import settings as _settings
+        from backend.security import rate_limiter as _rl
+
+        orig_allow_priv = _settings.ALLOW_PRIVATE_CAMERA_IPS
+        orig_trusted = _settings.TRUSTED_PROXIES
+        orig_max_body = _settings.MAX_REQUEST_BODY_BYTES
+        synth_ips = ["198.51.100.77", "198.51.100.78", "198.51.100.79", "198.51.100.80"]
+        try:
+            # 25a. Private RFC1918, loopback, CGNAT & local service ports blocked when ALLOW_PRIVATE_CAMERA_IPS=False
+            _settings.ALLOW_PRIVATE_CAMERA_IPS = False
+            for blocked_url in [
+                "http://10.0.0.1:80/live",
+                "http://192.168.1.50:554/stream1",
+                "http://172.16.0.5:8080/mjpg",
+                "http://100.64.0.10:80/snap.jpg",
+                "http://127.0.0.1:8888/hls",
+                "http://127.0.0.1:9050/",
+            ]:
+                r_priv = await client.get("/api/proxy/stream", params={"url": blocked_url})
+                assert r_priv.status_code == 403, f"Expected 403 for private/loopback SSRF {blocked_url}, got {r_priv.status_code}"
+            _settings.ALLOW_PRIVATE_CAMERA_IPS = True
+
+            # Even when ALLOW_PRIVATE_CAMERA_IPS=True (local dev/tests), internal MediaMTX/Tor loopback ports stay blocked
+            for infra_url in ["http://127.0.0.1:8888/hls", "http://127.0.0.1:8889/whep", "http://127.0.0.1:9050/"]:
+                r_inf = await client.get("/api/proxy/stream", params={"url": infra_url})
+                assert r_inf.status_code == 403, f"Expected 403 for loopback infra port {infra_url}, got {r_inf.status_code}"
+
+            # 25b. Trusted proxy isolates admin auth lockout per real client IP
+            _settings.TRUSTED_PROXIES = "127.0.0.1,::1"
+            for ip_k in synth_ips:
+                _rl.reset_client(ip_k)
+            bad_ip = "198.51.100.77"
+            good_ip = "198.51.100.78"
+            for _ in range(8):
+                bad_auth = await client.post(
+                    "/api/admin/verify",
+                    headers={"X-Real-IP": bad_ip, "X-Admin-Token": "wrong-token", "X-CSRF-Token": tor_csrf_token},
+                )
+                assert bad_auth.status_code == 401
+            locked_auth = await client.post(
+                "/api/admin/verify",
+                headers={"X-Real-IP": bad_ip, "X-Admin-Token": _settings.ADMIN_TOKEN, "X-CSRF-Token": tor_csrf_token},
+            )
+            assert locked_auth.status_code == 429, f"Expected 429 lockout for {bad_ip}, got {locked_auth.status_code}"
+            good_auth = await client.post(
+                "/api/admin/verify",
+                headers={"X-Real-IP": good_ip, "X-Admin-Token": _settings.ADMIN_TOKEN, "X-CSRF-Token": tor_csrf_token},
+            )
+            assert good_auth.status_code == 200, f"Expected 200 for unaffected client {good_ip}, got {good_auth.status_code}"
+
+            # 25c. Untrusted peer cannot spoof X-Forwarded-Host (CSRF) or X-Real-IP
+            _settings.TRUSTED_PROXIES = ""
+            spoof_host_res = await client.post(
+                "/api/streams/stop",
+                json={"stream_name": "test"},
+                headers={
+                    "X-Forwarded-Host": "evil.com",
+                    "Origin": "https://evil.com",
+                    "X-CSRF-Token": tor_csrf_token,
+                },
+            )
+            assert spoof_host_res.status_code == 403, f"Expected 403 for spoofed X-Forwarded-Host, got {spoof_host_res.status_code}"
+            # Because X-Real-IP is ignored when TRUSTED_PROXIES="", request uses peer 127.0.0.1 (not locked bad_ip)
+            untrusted_ip_auth = await client.post(
+                "/api/admin/verify",
+                headers={"X-Real-IP": bad_ip, "X-Admin-Token": _settings.ADMIN_TOKEN, "X-CSRF-Token": tor_csrf_token},
+            )
+            assert untrusted_ip_auth.status_code == 200, "Expected spoofed X-Real-IP to be ignored when proxy is untrusted"
+            _settings.TRUSTED_PROXIES = "127.0.0.1,::1"
+
+            # 25d. JSON body WAF blocks XSS/SQLi and enforces MAX_REQUEST_BODY_BYTES (413)
+            xss_body_res = await client.post(
+                "/api/streams/stop",
+                json={"stream_name": "<script>alert(1)</script>"},
+                headers={"X-CSRF-Token": tor_csrf_token},
+            )
+            assert xss_body_res.status_code == 403, f"Expected 403 for XSS in JSON body, got {xss_body_res.status_code}"
+            sqli_body_res = await client.post(
+                "/api/streams/stop",
+                json={"stream_name": "' UNION SELECT password FROM users"},
+                headers={"X-CSRF-Token": tor_csrf_token},
+            )
+            assert sqli_body_res.status_code == 403, f"Expected 403 for SQLi in JSON body, got {sqli_body_res.status_code}"
+            _settings.MAX_REQUEST_BODY_BYTES = 2048
+            oversize_res = await client.post(
+                "/api/streams/stop",
+                json={"stream_name": "a" * 4096},
+                headers={"X-CSRF-Token": tor_csrf_token},
+            )
+            assert oversize_res.status_code == 413, f"Expected 413 for oversized body, got {oversize_res.status_code}"
+            _settings.MAX_REQUEST_BODY_BYTES = orig_max_body
+
+            # 25e. Dedicated endpoint rate-limit bucket (active_probe: 60/60s) isolates per client IP
+            probe_ip = "198.51.100.79"
+            other_ip = "198.51.100.80"
+            for _ in range(60):
+                assert _rl.check_bucket_rate("active_probe", probe_ip, max_requests=60, window=60.0)
+            r_probe_limited = await client.post(
+                "/api/streams/play",
+                json={},
+                headers={"X-Real-IP": probe_ip, "X-CSRF-Token": tor_csrf_token},
+            )
+            assert r_probe_limited.status_code == 429, f"Expected 429 when active_probe bucket exhausted, got {r_probe_limited.status_code}"
+            r_other_ok = await client.post(
+                "/api/streams/play",
+                json={},
+                headers={"X-Real-IP": other_ip, "X-CSRF-Token": tor_csrf_token},
+            )
+            assert r_other_ok.status_code != 429, f"Other client IP should not be rate limited, got {r_other_ok.status_code}"
+
+            # 25f. HTTPS headers (HSTS, X-Permitted-Cross-Domain-Policies, Secure CSRF cookie) and tightened CSP
+            https_csrf = await client.get(
+                "/api/security/csrf",
+                headers={"X-Forwarded-Proto": "https"},
+            )
+            assert https_csrf.status_code == 200
+            assert "strict-transport-security" in https_csrf.headers
+            assert https_csrf.headers.get("x-permitted-cross-domain-policies") == "none"
+            set_cookie_hdr = https_csrf.headers.get("set-cookie", "").lower()
+            assert "worldcams_csrf=" in set_cookie_hdr and "secure" in set_cookie_hdr, f"Expected Secure flag on CSRF cookie: {set_cookie_hdr}"
+            csp = https_csrf.headers.get("content-security-policy", "")
+            assert "frame-src 'self'" in csp and "media-src 'self' blob:" in csp and "connect-src 'self' blob:" in csp, f"CSP not tightened: {csp}"
+            assert "frame-ancestors 'self'" in csp
+            print("    -> Enhanced WAF hardening (SSRF RFC1918, trusted proxy isolation, body WAF/413, buckets, HSTS/CSP) verified")
+        finally:
+            _settings.ALLOW_PRIVATE_CAMERA_IPS = orig_allow_priv
+            _settings.TRUSTED_PROXIES = orig_trusted
+            _settings.MAX_REQUEST_BODY_BYTES = orig_max_body
+            for ip_k in synth_ips:
+                _rl.reset_client(ip_k)
 
     print("\n[✓] ALL TESTS PASSED SUCCESSFULLY!")
 

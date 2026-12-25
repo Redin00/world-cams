@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     TOR_CONTROL_PORT: int = 9051
     TOR_CONTROL_PASSWORD: Optional[str] = None
 
+    # WAF & Reverse Proxy Security Settings
+    TRUSTED_PROXIES: str = "127.0.0.1,::1"
+    ALLOW_PRIVATE_CAMERA_IPS: bool = False
+    MAX_REQUEST_BODY_BYTES: int = 1048576
+
 settings = Settings()
 
 import ssl

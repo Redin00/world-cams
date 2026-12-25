@@ -45,6 +45,9 @@ from backend.security import (
     verify_csrf_token,
     verify_admin_token_constant_time,
     rate_limiter,
+    get_client_ip,
+    get_effective_host,
+    is_https_request,
     validate_safe_identifier,
     escape_sql_like,
     sanitize_text_field,
@@ -152,6 +155,7 @@ async def get_csrf_token_endpoint(request: Request):
         value=token,
         httponly=False,
         samesite="lax",
+        secure=is_https_request(request),
         path="/"
     )
     return resp
@@ -478,7 +482,7 @@ async def report_feed_availability(
 
 def check_admin_token(x_admin_token: Optional[str], request: Optional[Request] = None):
     """Validate administrator access token with constant-time comparison and brute-force lockout."""
-    client_ip = (request.client.host if (request and request.client) else "local")
+    client_ip = get_client_ip(request)
     if rate_limiter.is_auth_locked_out(client_ip):
         raise HTTPException(
             status_code=429,
@@ -1227,13 +1231,12 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
         route_info["status"] = "probed_unverified"
 
     # Auto-detect HTTPS reverse-proxy deployments even when .env leaves MEDIAMTX_HLS_URL at localhost
-    req_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
-    if (settings.MEDIAMTX_PLAYBACK_MODE or "auto").strip().lower() == "auto" and req_proto == "https":
+    if (settings.MEDIAMTX_PLAYBACK_MODE or "auto").strip().lower() == "auto" and is_https_request(request):
         route_info["playback_mode"] = "hls"
 
     # Dynamic host resolution for direct LAN/IP access without a reverse proxy:
-    # Rewrite 'localhost' or '127.0.0.1' with the host IP/domain used by the client.
-    client_host = request.headers.get("x-forwarded-host") or request.headers.get("host", "").split(":")[0] or ""
+    # Rewrite 'localhost' or '127.0.0.1' with the trusted effective host used by the client.
+    client_host = get_effective_host(request)
     if client_host and client_host not in ("localhost", "127.0.0.1", "0.0.0.0"):
         for k in ("webrtc_url", "webrtc_whep_url", "hls_url", "hls_manifest_url"):
             if route_info.get(k):
@@ -1253,6 +1256,7 @@ async def play_stream(req: StreamStartRequest, request: Request, db: AsyncSessio
 
 @app.get("/api/proxy/preview")
 async def proxy_shodan_preview(
+    request: Request,
     feed_id: Optional[str] = Query(None, max_length=128),
     ip: Optional[str] = Query(None, max_length=64),
     port: Optional[int] = Query(None, ge=1, le=65535),
@@ -1323,7 +1327,15 @@ async def proxy_shodan_preview(
     else:
         logger.debug(f"[PREVIEW] Bypassing DB due to refresh=true for {safe_ip}:{effective_port}")
 
-    # 2. Fetch from Shodan and persist image bytes into SQLite
+    # 2. Fetch from Shodan and persist image bytes into SQLite (rate-limited per client IP on cache misses)
+    if not rate_limiter.check_bucket_rate(
+        "shodan_preview_upstream", get_client_ip(request), max_requests=30, window=60.0
+    ):
+        return JSONResponse(
+            status_code=429,
+            content={"available": False, "detail": "Preview upstream rate limit reached. Please slow down."},
+        )
+
     img_bytes, ctype, status_code = await shodan_service.fetch_shodan_screenshot(
         safe_ip, effective_port, force_refresh=refresh
     )

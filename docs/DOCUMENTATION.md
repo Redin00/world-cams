@@ -177,9 +177,11 @@ sudo apt install tor && sudo systemctl enable --now tor
 
 Implemented primarily in [`backend/security.py`](../backend/security.py) and [`backend/main.py`](../backend/main.py):
 
-- **WAF Middleware**: Blocks Path Traversal (`/../etc/passwd`, `/.env`, `/.git`), SQL Injection, XSS, Command Injection, and automated scanner User-Agents (`sqlmap`, etc.) with HTTP `403`.
-- **Multi-Layered CSRF Protection**: Validates `Origin`/`Referer`, `Sec-Fetch-Site` Fetch Metadata, rejects HTML `<form>` submissions to JSON endpoints, and enforces HMAC-signed Double-Submit tokens (`worldcams_csrf` cookie + `X-CSRF-Token` header) with automatic cookie self-healing via `GET /api/security/csrf`.
-- **SSRF Protection**: Blocks cloud metadata (`169.254.169.254`), DNS hostnames/rebinding on camera proxy endpoints, restricted internal ports (SSH, MediaMTX Control API), and cross-host redirects.
+- **WAF Middleware**: Blocks Path Traversal (`/../etc/passwd`, `/.env`, `/.git`), SQL Injection, XSS, Command Injection (in URLs, query parameters, **and JSON request bodies**), oversized request bodies (`MAX_REQUEST_BODY_BYTES`, HTTP `413`), and automated scanner User-Agents (`sqlmap`, etc.) with HTTP `403`.
+- **Trusted-Proxy Real-IP & Bounded Rate Limiting**: Resolves `X-Real-IP` / right-to-left `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` **only** when the peer IP matches `TRUSTED_PROXIES`. Uses bounded in-memory sliding windows with periodic garbage collection and dedicated quotas: `360/min` general API, `60/min` active probing (`play`, `resolve-rtsp`, `retry-default-creds`, `availability`), `20/min` heavy ops (`shodan/search`, `admin/classify-previews`), `30/min` upstream Shodan preview misses, and `8` failed admin logins/min lockout.
+- **Multi-Layered CSRF Protection**: Validates `Origin`/`Referer` against the trusted effective host, enforces `Sec-Fetch-Site` Fetch Metadata, rejects HTML `<form>` submissions to JSON endpoints, and enforces HMAC-signed Double-Submit tokens (`worldcams_csrf` cookie, automatically marked `Secure` on HTTPS, + `X-CSRF-Token` header) with automatic cookie self-healing via `GET /api/security/csrf`.
+- **Hardened Security Headers & CSP**: Injects `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `X-Permitted-Cross-Domain-Policies: none`, HTTPS-only `Strict-Transport-Security` (HSTS), and a tightened same-origin CSP (`media-src 'self' blob:; frame-src 'self'; connect-src 'self' blob:; frame-ancestors 'self'`).
+- **SSRF Protection**: Blocks cloud metadata (`169.254.169.254`), link-local/multicast/unspecified, **RFC1918 private (`10/8`, `172.16/12`, `192.168/16`), loopback, CGNAT (`100.64/10`), and reserved IP ranges** by default (`ALLOW_PRIVATE_CAMERA_IPS=false`), DNS hostnames/rebinding, internal/restricted ports (SSH, MediaMTX, Tor, app port), and cross-host redirects.
 - **Anti-Honeypot Isolated Web Portals (`/api/proxy/web`)**: Camera management pages are fetched server-side, statically parsed for embedded MJPEG/JPEG URLs, and rendered as read-only sanitized HTML with **all remote JavaScript, iframes, and objects stripped and blocked** (`script-src 'none'; object-src 'none'; sandbox`). Non-image payloads disguised as streams (e.g., `MZ` executables or HTML/XSS) are rejected with HTTP `415`.
 - **Admin Token & Batch Operations**: Protected endpoints (favorites toggle, feed deletion, batch deletion, admin AI classification) require `ADMIN_TOKEN` via `X-Admin-Token`.
 
@@ -190,16 +192,27 @@ Implemented primarily in [`backend/security.py`](../backend/security.py) and [`b
 Because FastAPI proxies HLS (`/api/hls/...`) and WebRTC WHEP (`/api/whep/...`) over the same origin, **only a single `location /` block is needed** in Nginx with default `.env` settings (`MEDIAMTX_PLAYBACK_MODE=auto`, `MEDIAMTX_HLS_URL=http://localhost:8888`, `MEDIAMTX_WHEP_URL=http://localhost:8889`):
 
 ```nginx
-location / {
-    proxy_pass http://127.0.0.1:8000;
-    proxy_http_version 1.1;
-    proxy_set_header Connection "";
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_buffering off;       # Required for live MJPEG & HLS streaming
-    proxy_read_timeout 120s;   # Prevents 504 timeouts during Tor RTSP probing
+# Optional edge-level rate limiting (placed in the http {} block)
+limit_req_zone $binary_remote_addr zone=wc_api:10m rate=15r/s;
+limit_req_zone $binary_remote_addr zone=wc_probe:10m rate=2r/s;
+
+server {
+    # ... server_name & TLS config ...
+    client_max_body_size 2m;
+
+    location / {
+        limit_req zone=wc_api burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;       # Required for live MJPEG & HLS streaming
+        proxy_read_timeout 120s;   # Prevents 504 timeouts during Tor RTSP probing
+    }
 }
 ```
 
@@ -250,6 +263,11 @@ VISUAL_CLASSIFIER_MODEL=google/siglip2-base-patch16-224
 # VISUAL_CLASSIFIER_MODEL=google/siglip2-so400m-patch14-384
 VISUAL_CLASSIFIER_DEVICE=auto
 VISUAL_CLASSIFIER_MIN_SCORE=0.045
+
+# WAF & Reverse Proxy Security
+TRUSTED_PROXIES=127.0.0.1,::1
+ALLOW_PRIVATE_CAMERA_IPS=false
+MAX_REQUEST_BODY_BYTES=1048576
 ```
 
 ---
