@@ -9,18 +9,26 @@
 
 **WorldCams** is a cybersecurity intelligence dashboard that discovers, maps, and audits internet-exposed IP surveillance cameras (RTSP, HTTP/MJPEG, and Web Management Consoles). It bridges RTSP streams to browser-native WebRTC and Low-Latency HLS via **MediaMTX**, handles legacy SSL/TLS camera quirks, and visualizes global exposures on an interactive dark-mode map.
 
-> **Full Database (with embedded preview images):** A larger SQLite database containing locally scraped `image_bytes` previews and pre-computed AI visual context labels (classified with `google/siglip2-so400m-patch14-384`) is available here: [Download Full DB (`ufile.io`)](https://ufile.io/chd23z80). Replace `world_cams.db` with the downloaded file to load previews locally without hitting Shodan.
+> **Full Database (with embedded preview images):** A larger SQLite database containing locally scraped `image_bytes` previews and pre-computed AI visual context labels (classified with `google/siglip2-so400m-patch14-384`) is available here: [Download Full DB (`ufile.io`)](https://ufile.io/2gnbwr8l). Replace `world_cams.db` with the downloaded file to load previews locally without hitting Shodan.
 
 ---
 
 ## ⚡ Quickstart
 
 ### Prerequisites
-- **Python 3.10+** (or **Docker / Docker Compose**)
+- **Git** and **Python 3.10+** (or **Docker / Docker Compose**)
 - Works natively on **Linux** (`x86_64`, `ARM64`), **Windows** (`x86_64`), and **macOS**.
 
-### 🐧 Linux / macOS
-Automatically sets up `venv`, installs dependencies, downloads MediaMTX, and launches the platform:
+### 1. Clone the Repository
+```bash
+git clone https://github.com/Redin00/world-cams.git
+cd world-cams
+```
+
+### 2. Launch WorldCams
+
+#### 🐧 Linux / macOS
+Automatically creates `venv`, installs dependencies, downloads MediaMTX, **copies `.env.example` to `.env` if missing**, and launches the platform:
 ```bash
 ./scripts/run.sh
 
@@ -28,20 +36,38 @@ Automatically sets up `venv`, installs dependencies, downloads MediaMTX, and lau
 ./scripts/run.sh 8080
 ```
 
-### 🪟 Windows
-Double-click **`run.bat`** in the project root, or run from terminal:
-```cmd
-run.bat 8080
-```
-*(PowerShell: `.\scripts\run.ps1 -Port 8080`)*
+#### 🪟 Windows
+Double-click **`run.bat`** in the project root, or run from terminal (unlike `run.sh`, the Windows launcher does **not** auto-copy `.env.example` — copy it manually if you want to customize settings):
+```powershell
+# Optional: create .env to customize keys/ports
+Copy-Item .env.example .env
 
-### 🐳 Docker / Docker Compose
-Cross-platform container bundling Python, **MediaMTX**, **ffmpeg**, and optional **Tor**:
+# Launch (CMD or PowerShell)
+run.bat 8080
+# or: .\scripts\run.ps1 -Port 8080
+```
+
+#### 🐳 Docker / Docker Compose
+Cross-platform container bundling Python, **MediaMTX**, **ffmpeg**, and optional **Tor** (copy `.env.example` first if you want to pass custom variables via Docker Compose):
 ```bash
-cp .env.example .env
+cp .env.example .env   # Optional: edit keys/ports/ADMIN_TOKEN before starting
 docker compose up -d --build
 ```
 Changes persist directly to `./world_cams.db`. Only port `8000` (or `APP_PORT`) needs to be exposed because HLS (`/api/hls/...`) and WebRTC WHEP (`/api/whep/...`) are proxied over the same origin.
+
+### 3. Updating
+```bash
+git pull
+
+# Linux / macOS (if dependencies changed: ./venv/bin/pip install -r requirements.txt)
+./scripts/run.sh
+
+# Windows (if dependencies changed: .\venv\Scripts\pip install -r requirements.txt)
+run.bat
+
+# Docker
+docker compose up -d --build
+```
 
 Once started, open: 👉 **`http://localhost:8000`**
 
